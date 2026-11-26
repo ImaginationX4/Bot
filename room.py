@@ -118,6 +118,14 @@ class Room:
                 self.db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, role TEXT)")
                 self.db.execute("INSERT INTO people SELECT rowid,name,role FROM legacy_people")
                 self.db.execute("DROP TABLE legacy_people")
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS agent_groups (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, coordinator_id INTEGER NOT NULL,
+            FOREIGN KEY (id, coordinator_id) REFERENCES group_members(group_id, agent_id)
+                DEFERRABLE INITIALLY DEFERRED)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS group_members (
+            group_id INTEGER NOT NULL REFERENCES agent_groups(id),
+            agent_id INTEGER NOT NULL REFERENCES people(id), PRIMARY KEY (group_id, agent_id))""")
         self.db.execute("CREATE TABLE IF NOT EXISTS private_dispatch (task_id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS private_messages (
             id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL)""")
@@ -141,6 +149,8 @@ class Room:
             self.db.execute("ALTER TABLE ralph_tasks ADD COLUMN deadline REAL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS team_plans (
             id INTEGER PRIMARY KEY, goal TEXT NOT NULL, planner INTEGER NOT NULL, cards TEXT NOT NULL)""")
+        if "group_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(team_plans)")}:
+            self.db.execute("ALTER TABLE team_plans ADD COLUMN group_id INTEGER REFERENCES agent_groups(id)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS team_verdict (
             parent_id INTEGER PRIMARY KEY, status TEXT NOT NULL, detail TEXT NOT NULL)""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS team_reference (
@@ -152,6 +162,8 @@ class Room:
         self.db.execute("""CREATE TABLE IF NOT EXISTS solo_cards (
             task_id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, request_id TEXT UNIQUE NOT NULL,
             outcome TEXT NOT NULL DEFAULT '')""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS review_requests (
+            parent_task INTEGER PRIMARY KEY REFERENCES solo_cards(task_id), request TEXT NOT NULL)""")
         with self.db:
             self.db.execute("""UPDATE group_tasks SET status='failed' WHERE status='running'
                 AND id IN (SELECT task_id FROM solo_cards)""")
@@ -182,6 +194,35 @@ class Room:
     def members(self):
         with self.lock:
             return self.db.execute("SELECT id,name,role FROM people ORDER BY id").fetchall()
+
+    def create_group(self, name, member_ids, coordinator_id):
+        name = name.strip()
+        selected = set(member_ids)
+        if not name or coordinator_id not in selected:
+            raise ValueError("Enter a group name and choose a coordinator from its members.")
+        with self.lock, self.db:
+            if not selected.issubset(agent_id for agent_id, _, _ in self.members()):
+                raise ValueError("Choose existing agents as group members.")
+            group_id = self.db.execute("INSERT INTO agent_groups(name, coordinator_id) VALUES (?, ?)",
+                                       (name, coordinator_id)).lastrowid
+            self.db.executemany("INSERT INTO group_members(group_id, agent_id) VALUES (?, ?)",
+                                ((group_id, agent_id) for agent_id in selected))
+            return group_id
+
+    def list_groups(self):
+        with self.lock:
+            return self.db.execute("SELECT id, name FROM agent_groups ORDER BY id").fetchall()
+
+    def get_group(self, group_id):
+        with self.lock:
+            row = self.db.execute("SELECT name, coordinator_id FROM agent_groups WHERE id=?",
+                                  (group_id,)).fetchone()
+            if row is None:
+                return None
+            members = self.db.execute("SELECT agent_id FROM group_members WHERE group_id=? ORDER BY agent_id",
+                                      (group_id,)).fetchall()
+            return {"id": group_id, "name": row[0], "member_ids": [agent_id for agent_id, in members],
+                    "coordinator_id": row[1]}
 
     def private_messages(self, agent_id):
         with self.lock:
@@ -231,7 +272,19 @@ class Room:
             raise ValueError("草稿缺少交付物或完成条件，请重新生成。")
         return draft
 
+    def plan_group(self, group_id, goal):
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError("找不到该群。")
+        return self._plan_team(goal, group["coordinator_id"], group["member_ids"], card_count=None,
+                               group_id=group_id)
+
     def plan_team(self, goal, planner, candidates, reference=None, dependent=False, revise=False, final=False):
+        return self._plan_team(goal, planner, candidates, reference, dependent, revise, final,
+                               card_count=3 if final else 2)
+
+    def _plan_team(self, goal, planner, candidates, reference=None, dependent=False, revise=False, final=False,
+                   *, card_count, group_id=None):
         revise = revise or final
         dependent = dependent or revise
         if reference is not None:
@@ -245,7 +298,10 @@ class Room:
             raise ValueError("请填写总目标并选择规划者和可用成员。")
         if final and (len(set(candidates)) != 3 or planner in candidates):
             raise ValueError("最终验收需要规划者以外的三名候选成员。")
-        stages = "开发、测试、最终验收三张卡，分别交给三名不同候选人；验收使用开发修订后的文件" if final else "两个串行子任务"
+        stages = {None: "一至两张串行任务卡。目标要求成员交接时拆为两张卡，按目标指定的成员分配；"
+                        "第二张卡用 inputs 字段列出需要从第一张卡接收的文件相对路径（字符串数组）",
+                  2: "两个串行子任务",
+                  3: "开发、测试、最终验收三张卡，分别交给三名不同候选人；验收使用开发修订后的文件"}[card_count]
         context = {"goal": goal.strip(), "planner": members[planner], "candidates": [members[i] for i in candidates]}
         prompt = ("你是指定的规划者。根据目标和候选成员职责，自行分配" + stages + "。仅返回 JSON 数组。"
                   "每项含整数 owner_id，以及非空字符串 description、deliverable、criteria。\n"
@@ -259,7 +315,8 @@ class Room:
             raw = run_turn(folder, "plan", prompt, lambda _: None,
                            env={**os.environ, "OPENCODE_CONFIG_CONTENT": '{"permission":{"*":"deny"}}'})
         cards = json.loads(raw)
-        if not isinstance(cards, list) or len(cards) != (3 if final else 2):
+        counts = (1, 2) if group_id is not None else (card_count,)
+        if not isinstance(cards, list) or len(cards) not in counts:
             raise ValueError("任务卡数量与所选流程不符。")
         for card in cards:
             if (not isinstance(card, dict) or type(card.get("owner_id")) is not int
@@ -277,7 +334,8 @@ class Room:
         if revise:
             cards[1]["revise"] = True
         cards[0].pop("inputs", None)
-        if dependent:
+        group_inputs = group_id is not None and len(cards) == 2 and cards[1].get("inputs", []) != []
+        if dependent or group_inputs:
             paths = cards[1].get("inputs")
             if not isinstance(paths, list) or not paths:
                 raise ValueError("计划必须指定第二步需要的第一步交付文件。")
@@ -287,20 +345,23 @@ class Room:
                         or any(ch in '<>:"|?*' or ord(ch) < 32 for ch in path)):
                     raise ValueError("交接文件必须使用工作目录内的相对路径。")
             cards[1]["inputs"] = list(dict.fromkeys(paths))
-        else:
+        elif len(cards) >= 2:
             cards[1].pop("inputs", None)
         with self.lock, self.db:
-            parent = self.db.execute("INSERT INTO team_plans(goal,planner,cards) VALUES (?,?,?)",
-                                   (goal.strip(), planner, json.dumps(cards, ensure_ascii=False))).lastrowid
+            parent = self.db.execute("INSERT INTO team_plans(goal,planner,cards,group_id) VALUES (?,?,?,?)",
+                                     (goal.strip(), planner, json.dumps(cards, ensure_ascii=False), group_id)).lastrowid
             if final:
                 self.db.execute("INSERT INTO team_verdict VALUES (?, '待验收', '')", (parent,))
             if reference is not None:
                 self.db.execute("INSERT INTO team_reference VALUES (?,?,?)", (parent, *reference))
             return parent
 
-    def team_plans(self):
+    def team_plans(self, group_id=None):
+        query = "SELECT id,goal,planner,cards FROM team_plans"
         with self.lock:
-            return self.db.execute("SELECT id,goal,planner,cards FROM team_plans ORDER BY id DESC").fetchall()
+            if group_id is None:
+                return self.db.execute(query + " ORDER BY id DESC").fetchall()
+            return self.db.execute(query + " WHERE group_id=? ORDER BY id DESC", (group_id,)).fetchall()
 
     def team_child(self, parent, position):
         with self.lock:
@@ -324,14 +385,14 @@ class Room:
             return [], "第一步缺少指定交付物：" + "、".join(missing)
         return [(name, outputs[name]) for name in required], ""
 
-    def start_team(self, parent):
+    def start_team(self, parent, *, group_id=None):
         if not self.dispatch_lock.acquire(blocking=False):
             raise ValueError("已有分工任务正在派单。")
         try:
             with self.lock:
                 reference = self.db.execute("SELECT name,content FROM team_reference WHERE parent_id=?", (parent,)).fetchone()
-                row = self.db.execute("SELECT cards,goal FROM team_plans WHERE id=?", (parent,)).fetchone()
-            if not row:
+                row = self.db.execute("SELECT cards,goal,group_id FROM team_plans WHERE id=?", (parent,)).fetchone()
+            if not row or (group_id is not None and row[2] != group_id):
                 raise ValueError("找不到该分工任务。")
             cards = json.loads(row[0])
             for position, card in enumerate(cards[:2], 1):
@@ -350,8 +411,9 @@ class Room:
                 if card.get("revise"):
                     criteria += "\n读取交接的原件，将完整审阅报告写入文件，每条列出问题、依据和修改建议。"
                 self.start_card(card["owner_id"], card["deliverable"], criteria, "",
-                                f"team:{parent}:{position}", description=card["description"], reference=reference, inputs=inputs)
-            if cards[1].get("revise"):
+                                f"team:{parent}:{position}", description=card["description"], reference=reference,
+                                inputs=inputs, review_group=row[2])
+            if len(cards) >= 2 and cards[1].get("revise"):
                 self.revise_team(parent, cards[0], reference)
             if len(cards) == 3:
                 self.accept_team(parent, row[1], cards[2])
@@ -442,7 +504,41 @@ class Room:
         return sorted(p for p in folder.rglob("*") if p not in sources and p.is_file() and p.resolve().is_relative_to(folder.resolve())
                       and ".git" not in p.relative_to(folder).parts)
 
-    def start_card(self, agent_id, deliverable, criteria, command, request_id, *, description=None, reference=None, inputs=(), revision_files=()):
+    def review_record(self, task_id):
+        with self.lock:
+            return self.db.execute("""SELECT r.request,c.task_id,c.agent_id,t.status,c.outcome
+                FROM review_requests r LEFT JOIN solo_cards c ON c.request_id='review:' || r.parent_task
+                LEFT JOIN group_tasks t ON t.id=c.task_id WHERE r.parent_task=?""", (task_id,)).fetchone()
+
+    def run_requested_review(self, task_id, request, peers, prompt):
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO review_requests VALUES (?,?)", (task_id, request))
+        data = json.loads(request.removeprefix("REQUEST_REVIEW").strip())
+        reviewer, filename, question = data["reviewer_id"], data["file"], data["question"]
+        if type(reviewer) is not int or reviewer not in peers or not isinstance(question, str) or not question.strip():
+            raise ValueError("审阅请求需要指定同群队友和审阅问题。")
+        folder = self.solo_folder(task_id)
+        files = {p.relative_to(folder).as_posix(): p for p in self.solo_files(task_id)}
+        if filename not in files:
+            raise ValueError("审阅请求中的文件尚未交付。")
+        child = self.start_card(reviewer, "review.md", "审阅实际输入，在 review.md 写出具体意见。", "",
+                                f"review:{task_id}", description=question, inputs=[(filename, files[filename])],
+                                review_parent=task_id)
+        _, _, _, status, outcome = self.review_record(task_id)
+        report = self.solo_folder(child) / "review.md"
+        if status not in ("awaiting_confirmation", "completed") or report not in self.solo_files(child):
+            raise ValueError(f"审阅未交付：{outcome}")
+        feedback = report.read_text(encoding="utf-8-sig").strip()
+        if not feedback:
+            raise ValueError("审阅意见为空。")
+        result = run_turn(folder, "build", prompt + f"\n你的审阅请求：{request}\n队友的 review.md：\n{feedback}"
+                          "\n现在继续原任务，结合意见完成原文件，并说明采纳情况。本轮不能再委派。", lambda _: None)
+        if result.strip().startswith("REQUEST_REVIEW") or files[filename] not in self.solo_files(task_id):
+            raise ValueError("原任务未完成最终交付：" + result)
+        return result
+
+    def start_card(self, agent_id, deliverable, criteria, command, request_id, *, description=None, reference=None,
+                   inputs=(), revision_files=(), review_group=None, review_parent=None):
         if not deliverable.strip() or not criteria.strip():
             raise ValueError("请填写交付物和完成条件。")
         card = f"交付物\n{deliverable.strip()}\n\n完成条件\n{criteria.strip()}"
@@ -453,7 +549,8 @@ class Room:
             if existing:
                 return existing[0]
             member = self.db.execute("SELECT name,role FROM people WHERE id=?", (agent_id,)).fetchone()
-            if not member or self.active or self.pending():
+            previous_active = self.active
+            if not member or (self.active and review_parent is None) or self.pending():
                 raise ValueError("请选择已有成员，并等待当前任务结束。")
             task_id = self.db.execute("INSERT INTO messages VALUES ('You','Task',?)", (card,)).lastrowid
             self.db.execute("INSERT INTO group_tasks VALUES (?,'running')", (task_id,))
@@ -481,7 +578,20 @@ class Room:
                 shutil.copyfile(source, target)
                 label = "修订输入" if revision_files else "第一步交付物"
                 prompt += f"\n{label}（相对当前工作目录）：{relative_input}"
-            outcome = run_turn(folder, "build", prompt, lambda _: None)
+            instructions = prompt
+            peers = {}
+            if review_group is not None:
+                ids = self.get_group(review_group)["member_ids"]
+                peers = {i: {"name": name, "role": role} for i, name, role in self.members()
+                         if i in ids and i != agent_id}
+                if peers:
+                    instructions += ("\n可以主动向一名队友请求一次审阅。按职责自行选择。先写好文件；如需审阅，暂停交付，"
+                                     "最终回复只写 REQUEST_REVIEW 后接 JSON 对象，字段 reviewer_id（整数）、"
+                                     "file（已写文件相对路径）、question（具体请求）。系统会派单并带回真实意见。"
+                                     "无需审阅则直接完成。队友：" + json.dumps(peers, ensure_ascii=False))
+            outcome = run_turn(folder, "build", instructions, lambda _: None)
+            if peers and outcome.strip().startswith("REQUEST_REVIEW"):
+                outcome = self.run_requested_review(task_id, outcome.strip(), peers, prompt)
             if revision_files:
                 outputs = {p.relative_to(folder).as_posix() for p in self.solo_files(task_id)}
                 missing = set(revision_files) - outputs
@@ -500,7 +610,7 @@ class Room:
             status, outcome = "failed", str(error)
         finally:
             with self.lock, self.db:
-                self.active = ""
+                self.active = previous_active
                 self.db.execute("UPDATE group_tasks SET status=? WHERE id=?", (status, task_id))
                 self.db.execute("UPDATE solo_cards SET outcome=? WHERE task_id=?", (outcome, task_id))
         return task_id

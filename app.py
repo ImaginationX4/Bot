@@ -24,6 +24,18 @@ def submit(action, value):
         st.rerun()
 
 
+def show_files(task_id):
+    for path in room.solo_files(task_id):
+        label = str(path.relative_to(room.solo_folder(task_id)))
+        data = path.read_bytes()
+        with st.expander(label):
+            try:
+                st.code(data.decode("utf-8"), language=None)
+            except UnicodeDecodeError:
+                st.caption(f"{len(data)} bytes")
+            st.download_button("下载", data, file_name=path.name, key=f"file_{task_id}_{label}")
+
+
 room = open_room()
 people, _, _ = room.snapshot()
 if not people:
@@ -41,7 +53,87 @@ if not people:
     st.stop()
 
 with st.sidebar:
-    names = {i: name for i, name, _ in room.members()}
+    agents = room.members()
+    names = {i: name for i, name, _ in agents}
+    labels = {i: f"{name} · {role}" for i, name, role in agents}
+    groups = dict(room.list_groups())
+    if st.button("创建群聊"):
+        st.session_state.group_view = "create"
+    for group_id, group_name in groups.items():
+        if st.button(group_name, key=f"open_group_{group_id}"):
+            st.session_state.group_view = group_id
+    view = st.session_state.get("group_view")
+    if view is not None and st.button("返回会话列表"):
+        del st.session_state.group_view
+        st.rerun()
+
+if view == "create":
+    st.title("创建群聊")
+    group_name = st.text_input("群名")
+    member_ids = st.multiselect("群成员", list(names), format_func=labels.get)
+    coordinator = st.selectbox("群协调者", member_ids, format_func=labels.get)
+    if st.button("创建", disabled=not group_name.strip() or coordinator is None):
+        try:
+            st.session_state.group_view = room.create_group(group_name, member_ids, coordinator)
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            st.rerun()
+    st.stop()
+
+if view is not None:
+    group = room.get_group(view)
+    st.title(group["name"])
+    st.text("协调者：" + names[group["coordinator_id"]])
+    st.subheader("群成员")
+    for member_id in group["member_ids"]:
+        st.text(labels[member_id])
+    with st.form(f"plan_in_group_{view}"):
+        goal = st.text_area("群目标")
+        if st.form_submit_button("生成计划"):
+            try:
+                room.plan_group(view, goal)
+            except (ValueError, RuntimeError, OSError) as error:
+                st.error(str(error))
+    for parent, goal, planner, raw in room.team_plans(group_id=view):
+        st.subheader(goal)
+        st.caption("协调者：" + names[planner])
+        pending_cards = False
+        blocked = False
+        for position, card in enumerate(json.loads(raw), 1):
+            st.write(f"{position}. {names[card['owner_id']]} · {card['description']}")
+            st.text(f"交付物：{card['deliverable']}\n完成条件：{card['criteria']}")
+            child = room.team_child(parent, position)
+            if child:
+                task_id, status, outcome = child
+                st.caption(f"任务 #{task_id} · {status}")
+                review = room.review_record(task_id)
+                if review:
+                    request, child_id, reviewer, review_status, reply = review
+                    st.text(request)
+                    if child_id is not None:
+                        st.caption(f"审阅任务 #{child_id} · {names[reviewer]} · {review_status}")
+                        st.write(reply)
+                        show_files(child_id)
+                st.write(outcome)
+                show_files(task_id)
+            else:
+                pending_cards = True
+                if card.get("inputs") and room.team_child(parent, 1):
+                    _, reason = room.team_inputs(parent, card["inputs"])
+                    if reason:
+                        blocked = True
+                        st.error(reason)
+        if pending_cards and not blocked and st.button("开始", key=f"group_start_{view}_{parent}"):
+            try:
+                room.start_team(parent, group_id=view)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.rerun()
+    st.stop()
+
+with st.sidebar:
     selected = st.selectbox("Conversation", [None, *names],
                             format_func=lambda i: "Group chat" if i is None else names[i])
     st.header("Group members")
@@ -55,18 +147,6 @@ with st.sidebar:
             submit(room.add_member, (name, role))
     if st.button("Open work folder"):
         os.startfile(room.work)
-
-def show_files(task_id):
-    for path in room.solo_files(task_id):
-        label = str(path.relative_to(room.solo_folder(task_id)))
-        data = path.read_bytes()
-        with st.expander(label):
-            try:
-                st.code(data.decode("utf-8"), language=None)
-            except UnicodeDecodeError:
-                st.caption(f"{len(data)} bytes")
-            st.download_button("下载", data, file_name=path.name, key=f"file_{task_id}_{label}")
-
 
 if selected is not None:
     st.title(f"Private chat · {names[selected]}")
@@ -149,6 +229,7 @@ st.title("Group chat")
 
 
 with st.expander("分工任务"):
+    st.subheader("手动规划")
     with st.form("plan_team"):
         goal = st.text_area("总目标")
         planner = st.selectbox("规划者", list(names), format_func=names.get)
@@ -162,6 +243,20 @@ with st.expander("分工任务"):
                 room.plan_team(goal, planner, candidates, (upload.name, upload.getvalue()) if upload else None, dependent=dependent, revise=revise, final=final)
             except (ValueError, RuntimeError, OSError) as error:
                 st.error(str(error))
+    if groups:
+        group_id = st.selectbox("打开已有群", list(groups), key="saved_group",
+                                format_func=lambda i: f"{groups[i]} (#{i})")
+        group = room.get_group(group_id)
+        st.text("成员：" + "、".join(names[i] for i in group["member_ids"]))
+        st.text("协调者：" + names[group["coordinator_id"]])
+        with st.form(f"group_goal_{group_id}"):
+            group_goal = st.text_area("群目标")
+            if st.form_submit_button("生成群计划"):
+                try:
+                    room.plan_group(group_id, group_goal)
+                except (ValueError, RuntimeError, OSError) as error:
+                    st.error(str(error))
+
     for parent, goal, planner, raw in room.team_plans():
         st.subheader(f"分工任务 #{parent} · {goal}")
         st.caption(f"规划者：{names[planner]}")
