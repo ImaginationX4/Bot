@@ -155,11 +155,14 @@ if selected is not None:
     draft_key = f"handoff_draft_{selected}"
     for msg_id, sender, body in history:
         with st.chat_message(sender):
+            if sender == "assistant":
+                st.caption(names[selected])
             st.markdown(body)
         if st.button(f"交给 {names[selected]} 执行", key=f"handoff_{msg_id}"):
             st.session_state[end_key] = msg_id
             st.session_state.pop(draft_key, None)
             st.session_state.pop(f"first_{msg_id}", None)
+    new_turn = st.container()
     last = st.session_state.get(end_key)
     if last is not None:
         candidates = {i: (sender, body) for i, sender, body in history if i <= last}
@@ -217,10 +220,17 @@ if selected is not None:
                 st.markdown(output)
     message = st.chat_input("Send a private message", key=f"private_{selected}")
     if message:
+        with new_turn:
+            with st.chat_message("user"):
+                st.markdown(message)
+            with st.chat_message("assistant"):
+                st.caption(names[selected])
+                reply = st.empty()
+                reply.markdown("正在回复…")
         try:
             room.private_chat(selected, message)
         except (ValueError, RuntimeError, OSError) as error:
-            st.error(str(error))
+            reply.error(str(error))
         else:
             st.rerun()
     st.stop()
