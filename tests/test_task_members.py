@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -8,6 +9,24 @@ from room import Room
 
 
 class TaskMembers(unittest.TestCase):
+    def test_discussion_uses_reply_and_denies_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            room = Room(Path(tmp))
+            try:
+                room.create([("Mei", "工程师"), ("Bo", "审核代码")])
+                with patch("room.Thread.start", lambda thread: thread.run()), patch(
+                    "room.run_turn", side_effect=["提议", "用路由器分发消息", "同意由路由器分发", "总结"]
+                ) as turn:
+                    room.start("开始思考怎么实现多智能体对话", discussion=True)
+                self.assertEqual(turn.call_count, 4)
+                for call in turn.call_args_list:
+                    self.assertEqual(call.args[1], "plan")
+                    config = json.loads(call.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+                    self.assertEqual(config["agent"]["plan"]["permission"], {"*": "deny"})
+                self.assertIn("用路由器分发消息", turn.call_args_list[2].args[2])
+            finally:
+                room.db.close()
+
     def selected_pair(self, restart):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

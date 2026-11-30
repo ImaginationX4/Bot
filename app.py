@@ -324,7 +324,7 @@ def chat():
             with st.expander(f"{name} · {title}"):
                 st.code(detail or title, language=None)
         else:
-            with st.chat_message("user" if kind == "Task" else name):
+            with st.chat_message("user" if kind in ("Task", "Discussion") else name):
                 st.caption(f"{name} · {kind}")
                 if kind == "Task acceptance":
                     st.code(body, language=None)
@@ -356,7 +356,8 @@ def chat():
     command = None
     total_seconds = 3600
     limit = 3
-    if not active and not pending and st.checkbox("Ralph mode"):
+    mode = st.radio("群聊模式", ["讨论", "执行任务"], horizontal=True, disabled=bool(active or pending))
+    if mode == "执行任务" and not active and not pending and st.checkbox("Ralph mode"):
         command = st.text_input("Acceptance command (runs in the work folder)")
         if st.checkbox("No total time limit"):
             total_seconds = None
@@ -368,16 +369,16 @@ def chat():
             limit = st.number_input("Maximum rounds", min_value=1, value=3)
     final_command = None
     executor = reviewer = planner = None
-    if not active and not pending and command is None:
+    if mode == "执行任务" and not active and not pending and command is None:
         names = {i: name for i, name, _ in room.members()}
         final_command = st.text_input("Acceptance command after final review (optional)")
         planner = st.selectbox("Planner (optional)", [None, *names],
                                format_func=lambda i: "Use executor" if i is None else names[i])
         executor = st.selectbox("Executor", list(names), format_func=names.get)
         reviewer = st.selectbox("Reviewer", [i for i in names if i != executor], format_func=names.get)
-    task = st.chat_input("Give the group a task", disabled=bool(active or pending))
+    task = st.chat_input("在群里发消息" if mode == "讨论" else "Give the group a task", disabled=bool(active or pending))
     if task:
-        submit(lambda value: room.start(value, command, limit, total_seconds, executor_id=executor, reviewer_id=reviewer, planner_id=planner, final_command=final_command), task)
+        submit(lambda value: room.start(value, command, limit, total_seconds, executor_id=executor, reviewer_id=reviewer, planner_id=planner, final_command=final_command, discussion=mode == "讨论"), task)
 
 
 chat()

@@ -13,7 +13,9 @@ class PrivateChat(unittest.TestCase):
         calls = []
         def fake(folder, mode, prompt, show_tool, env):
             self.assertEqual(mode, "plan")
-            self.assertEqual(json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"], {"*": "deny"})
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            self.assertEqual(config["permission"], {"*": "deny"})
+            self.assertEqual(config["agent"]["plan"], {"model": "deepseek/deepseek-flash", "variant": "low"})
             context = json.loads(prompt.split("\n", 1)[1])
             calls.append(context)
             return context["history"][0][1]

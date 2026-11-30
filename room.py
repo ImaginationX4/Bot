@@ -19,6 +19,12 @@ STEPS = (
     (1, "Final result", "plan", "Check the work against the task. Inspect any claimed files. Give the result and state any unmet condition."),
 )
 
+DISCUSSION_STEPS = (
+    *STEPS[:2],
+    (0, "Discussion reply", "plan", "Respond directly to one specific point in your teammate's reply."),
+    (1, "Summary", "plan", "Summarize the agreement and any open question."),
+)
+
 
 class TaskCancelled(Exception):
     pass
@@ -249,7 +255,11 @@ class Room:
                                 (agent_id, message))
                 context = {"name": member[0], "role": member[1], "history": self.private_history(agent_id)}
             prompt = "Reply to the user in character. Only converse.\n" + json.dumps(context, ensure_ascii=False)
-            env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps({"permission": {"*": "deny"}})}
+            config = {
+                "agent": {"plan": {"model": "deepseek/deepseek-flash", "variant": "low"}},
+                "permission": {"*": "deny"},
+            }
+            env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
             with TemporaryDirectory() as folder:
                 reply = run_turn(folder, "plan", prompt, lambda _: None, env=env)
             with self.lock, self.db:
@@ -678,7 +688,7 @@ class Room:
                 LEFT JOIN acceptance a ON a.task_id=t.id
                 WHERE t.id=(SELECT MAX(id) FROM group_tasks) ORDER BY a.round DESC LIMIT 1""").fetchone()
 
-    def start(self, task, command=None, max_rounds=3, total_seconds=3600, *, executor_id=None, reviewer_id=None, from_private=False, planner_id=None, final_command=None):
+    def start(self, task, command=None, max_rounds=3, total_seconds=3600, *, executor_id=None, reviewer_id=None, from_private=False, planner_id=None, final_command=None, discussion=False):
         if command is not None and (not command.strip() or (max_rounds is not None and max_rounds < 1)):
             raise ValueError("Enter an acceptance command and at least one round.")
         if command is not None and total_seconds is not None and not (0 < total_seconds < float("inf")):
@@ -691,7 +701,8 @@ class Room:
                 raise ValueError("Planner selection is available for ordinary group tasks.")
             ids, assigned = self.task_assignment(executor_id, reviewer_id, planner_id)
             with self.db:
-                task_id = self.db.execute("INSERT INTO messages VALUES ('You','Task',?)", (task.strip(),)).lastrowid
+                task_id = self.db.execute("INSERT INTO messages VALUES ('You',?,?)",
+                                          ("Discussion" if discussion else "Task", task.strip())).lastrowid
                 self.db.execute("INSERT INTO group_tasks VALUES (?, 'ready')", (task_id,))
                 self.db.execute("INSERT INTO task_members(task_id,executor_id,reviewer_id,planner_id) VALUES (?,?,?,?)", (task_id, *ids))
                 if final_command and final_command.strip():
@@ -850,6 +861,8 @@ class Room:
             step = first
             with self.lock:
                 row = self.db.execute("SELECT deadline FROM ralph_tasks WHERE task_id=?", (task_id,)).fetchone()
+                discussion = self.db.execute("SELECT kind FROM messages WHERE rowid=?", (task_id,)).fetchone() == ("Discussion",)
+            steps = DISCUSSION_STEPS if discussion else STEPS
             deadline = row[0] if row else None
             while True:
                 remaining(deadline)
@@ -860,7 +873,7 @@ class Room:
                         break
                     step = pending[2]
                     continue
-                index, phase, agent, instruction = STEPS[step]
+                index, phase, agent, instruction = steps[step]
                 if len(people) == 3:
                     executor, reviewer, planner = people
                     name, role = planner if step == 0 else people[index]
@@ -876,11 +889,17 @@ class Room:
                                             (task_id,)).fetchone()
                     messages = self.db.execute("SELECT name,kind,body FROM messages WHERE rowid>=? ORDER BY rowid",
                                                (start[0] if start else 0,)).fetchall()
+                context_instruction = ("Only discuss the user's message. Do not use tools or inspect files. "
+                                       "The last Discussion is the current topic." if discussion else
+                                       "The last Task is the user's current request.")
                 prompt = (f"You are {name}. Your role is {role}. {team}\n"
                           f"Write one public reply in your own name. Use short sentences. {instruction}\n"
-                          "The last Task is the user's current request. Use this shared chat history:\n"
+                          f"{context_instruction} Use this shared chat history:\n"
                           + json.dumps(messages, ensure_ascii=False))
                 options = {"deadline": deadline} if deadline is not None else {}
+                if discussion:
+                    options["env"] = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(
+                        {"agent": {"plan": {"permission": {"*": "deny"}}}, "permission": {"*": "deny"}})}
                 if row:
                     options["spawn"] = self.spawn
                 reply = run_turn(self.work, agent, prompt, lambda detail: self.post(name, "Tool", detail), **options)
