@@ -1,16 +1,46 @@
 import json
+import logging
+import os
+import queue
+import re
 import shutil
 import sqlite3
 import subprocess
+from collections import deque
+from io import TextIOWrapper
 from pathlib import Path
 from threading import RLock, Thread, Timer
 
-STEPS = (
-    (0, "Proposal", "plan", "Propose a short approach for the other member to check. Use no tools yet."),
-    (1, "Reply", "plan", "Respond to the proposal. Give one specific check or correction. Use no tools yet."),
-    (0, "Work", "build", "Do the task. Use the reply from the other member. Report what you did and any files."),
-    (1, "Final result", "plan", "Check the work against the task. Inspect any claimed files. Give the result and state any unmet condition."),
-)
+MAX_TURNS = 5
+TASK_BLOCK = re.compile(r"```task(?=\s)((?:(?!```).)*)```(?!\w)", re.DOTALL)
+
+
+def parse_tasks(text: str, member_names: list[str]) -> list[dict]:
+    names = {name.casefold(): name for name in member_names}
+    tasks = []
+    for block in TASK_BLOCK.finditer(text):
+        try:
+            item = json.loads(block[1])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        assignee, goal = item.get("assignee"), item.get("goal")
+        if not isinstance(assignee, str) or not isinstance(goal, str):
+            continue
+        name = names.get(assignee.strip().casefold())
+        if name and goal.strip() and not re.search(r"[\ud800-\udfff]", goal):
+            tasks.append({"assignee": name, "goal": goal.strip()})
+    return tasks
+
+
+def parse_mention(text: str, member_names: list[str]) -> str | None:
+    names = {name.casefold(): name for name in member_names if name}
+    if not names or "@" not in text:
+        return None
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    match = re.search(r"@(" + alternatives + r")(?!\w)", text.casefold())
+    return names[match[1]] if match else None
 
 
 def run_turn(folder, agent, prompt, show_tool):
@@ -19,20 +49,54 @@ def run_turn(folder, agent, prompt, show_tool):
         raise RuntimeError("Install OpenCode and add it to PATH.")
     native = Path(command).parent / "node_modules/opencode-ai/bin/opencode.exe"
     args = [str(native) if native.is_file() else command, "run", "--format", "json", "--agent", agent]
-    with subprocess.Popen(args, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
-        timer = Timer(600, process.kill)
+    tmp_dir = Path(folder) / ".tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = str(tmp_dir.resolve())
+    env = os.environ.copy()
+    env.update(TEMP=tmp_path, TMP=tmp_path, TMPDIR=tmp_path)
+    log_path = Path(folder) / "opencode.jsonl"
+    recent_lines = deque(maxlen=5)
+    last_tool = ""
+    timed_out = False
+    with (log_path.open("a", encoding="utf-8", newline="") as log,
+          subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process):
+        if isinstance(process.stdout, TextIOWrapper):
+            process.stdout.reconfigure(newline="")  # Preserve CLI line endings in the log.
+
+        def on_timeout():
+            nonlocal timed_out
+            timed_out = True
+            if os.name == "nt":
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                except OSError:
+                    pass  # Still kill the direct child if taskkill is unavailable.
+            process.kill()
+
+        timer = Timer(600, on_timeout)
         timer.start()
         replies, failure, diagnostic, finish = [], "", "", ""
         try:
-            process.stdin.write(prompt)
-            process.stdin.close()
+            try:
+                with process.stdin:
+                    process.stdin.write(prompt)
+            except BrokenPipeError:
+                pass  # The child can exit before reading its prompt. Drain its diagnostics.
             for line in process.stdout:
+                log.write(line)
+                log.flush()
+                raw = line.rstrip("\r\n")
+                if raw.strip():
+                    recent_lines.append(raw[:400])
                 try:
                     event = json.loads(line)
                 except ValueError:
                     diagnostic = line.strip() or diagnostic
+                    continue
+                if not isinstance(event, dict):
                     continue
                 part = event.get("part", {})
                 kind = event.get("type")
@@ -41,8 +105,9 @@ def run_turn(folder, agent, prompt, show_tool):
                 elif kind == "tool_use":
                     state = part["state"]
                     title = state.get("title") or part["tool"]
+                    last_tool = f"{part['tool']} ({state.get('status', '')}) · {title}"
                     detail = state.get("error") or state.get("output") or ""
-                    show_tool(f"{part['tool']} · {state['status']} · {title}\n{str(detail)[:1500]}")
+                    show_tool(f"{part['tool']} · {state.get('status', '')} · {title}\n{str(detail)[:1500]}")
                 elif kind == "step_finish":
                     finish = part.get("reason")
                 elif kind == "error":
@@ -51,11 +116,19 @@ def run_turn(folder, agent, prompt, show_tool):
             code = process.wait()
         finally:
             timer.cancel()
+            timer.join()
             if process.poll() is None:
                 process.kill()
     reply = "\n\n".join(replies).strip()
-    if failure or code or finish != "stop" or not reply:
-        raise RuntimeError(failure or diagnostic or f"OpenCode stopped before it finished (exit {code}, reason {finish}).")
+    if timed_out or failure or code or finish != "stop" or not reply:
+        reason = failure or diagnostic or f"OpenCode stopped before it finished (exit {code}, reason {finish})."
+        details = ["OpenCode timed out after 600s" if timed_out else reason]
+        if last_tool:
+            details.append(f"Last tool: {last_tool}")
+        if recent_lines:
+            details.extend(["Last raw events:", *recent_lines])
+        details.append(f"Full log: {log_path}")
+        raise RuntimeError("\n".join(details))
     return reply
 
 
@@ -66,22 +139,38 @@ class Room:
         self.lock = RLock()
         self.active = ""
         self.db = sqlite3.connect(folder / "group.db", check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.execute("CREATE TABLE IF NOT EXISTS people (name TEXT, role TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS messages (name TEXT, kind TEXT, body TEXT)")
-        last = self.db.execute("SELECT kind FROM messages ORDER BY rowid DESC LIMIT 1").fetchone()
-        if last and last[0] not in ("Final result", "Stopped"):
-            self.post("Group", "Stopped", "The app closed during this task. Check the work folder before you continue.")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, assignee TEXT NOT NULL, goal TEXT NOT NULL,
+            status TEXT NOT NULL, result TEXT DEFAULT '', work_dir TEXT NOT NULL)""")
+        with self.db:
+            self.db.execute("""UPDATE tasks SET status='FAILED', result='App restarted before task finished.'
+                               WHERE status IN ('PENDING', 'RUNNING')""")
+        last = self.db.execute("""SELECT kind FROM messages WHERE kind NOT IN ('TaskDispatch', 'TaskResult', 'Tool')
+                                  ORDER BY rowid DESC LIMIT 1""").fetchone()
+        if last and last[0] not in ("Final result", "Chat reply", "Stopped"):
+            self.post("Group", "Stopped", "The app closed before the conversation finished.")
+        self._task_queue = queue.Queue()
+        self._worker_thread = Thread(target=self._task_worker, daemon=True, name="task-worker")
+        self._worker_thread.start()
 
     def snapshot(self):
         with self.lock:
             people = self.db.execute("SELECT name, role FROM people ORDER BY rowid").fetchall()
             messages = self.db.execute("SELECT name, kind, body FROM messages ORDER BY rowid").fetchall()
-            return people, messages, self.active
+            cursor = self.db.cursor()
+            cursor.row_factory = sqlite3.Row
+            tasks = cursor.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
+            return people, messages, self.active, tasks
 
     def create(self, people):
-        if len(people) != 2 or not all(name and role for name, role in people):
-            raise ValueError("Enter both names and both roles.")
-        if people[0][0].casefold() == people[1][0].casefold():
+        people = [(name.strip(), role.strip()) for name, role in people]
+        if not 2 <= len(people) <= 5 or not all(name and role for name, role in people):
+            raise ValueError("Enter a name and role for each of 2 to 5 members.")
+        if len({name.casefold() for name, _ in people}) != len(people):
             raise ValueError("Give each person a different name.")
         with self.lock, self.db:
             if self.db.execute("SELECT 1 FROM people").fetchone():
@@ -94,28 +183,108 @@ class Room:
 
     def start(self, task):
         with self.lock:
-            people, _, active = self.snapshot()
-            if active or len(people) != 2 or not task.strip():
-                raise ValueError("Create the group and wait for the current task to finish before you send a task.")
-            self.post("You", "Task", task.strip())
-            self.active = f"{people[0][0]} · Proposal"
-            Thread(target=self.run, args=(people,), daemon=True).start()
+            people = self.db.execute("SELECT name, role FROM people ORDER BY rowid").fetchall()
+            if self.active or not people or not task.strip():
+                raise ValueError("Create a group, then send a message when the conversation is idle.")
+            speaker = parse_mention(task, [name for name, _ in people]) or people[0][0]
+            self.post("You", "Chat", task.strip())
+            self.active = f"{speaker} · Chat"
+            try:
+                Thread(target=self.run, args=(people, speaker), daemon=True).start()
+            except RuntimeError as exc:
+                self.active = ""
+                self.post("Group", "Stopped", str(exc))
+                raise
 
-    def run(self, people):
+    def run(self, people, speaker):
+        roles = dict(people)
+        names = list(roles)
         try:
-            for index, phase, agent, instruction in STEPS:
-                name, role = people[index]
+            for turn in range(1, MAX_TURNS + 1):
                 with self.lock:
-                    self.active = f"{name} · {phase}"
-                    _, messages, _ = self.snapshot()
-                prompt = (f"You are {name}. Your role is {role}. Your teammate is {people[1 - index][0]}.\n"
-                          f"Write one public reply in your own name. Use short sentences. {instruction}\n"
-                          "The last Task is the user's current request. Use this shared chat history:\n"
-                          + json.dumps(messages, ensure_ascii=False))
-                reply = run_turn(self.work, agent, prompt, lambda detail: self.post(name, "Tool", detail))
-                self.post(name, phase, reply)
+                    self.active = f"{speaker} · Chat"
+                    recent = self.db.execute("""SELECT name, kind, body FROM messages WHERE kind != 'Tool'
+                                               ORDER BY rowid DESC LIMIT 20""").fetchall()
+                    tasks = self.db.execute("SELECT id, assignee, status, goal FROM tasks ORDER BY id DESC LIMIT 10").fetchall()
+                board = "\n".join(f"[Task #{i} | {name} | {status}] {goal}" for i, name, status, goal in tasks)
+                prompt = (f"You are {speaker}. Your role is {roles[speaker]}.\n"
+                          f"Group members and roles: {json.dumps(roles, ensure_ascii=False)}\n"
+                          f"Recent tasks:\n{board}\n"
+                          'To assign hands-on work, append a task block at the end of your reply:\n'
+                          '```task\n{"assignee": "member name", "goal": "specific goal"}\n```\n'
+                          "Write one chat reply. Only discuss; do not use tools or perform tasks. "
+                          "To invite a teammate to speak next, write @ followed by their exact name. "
+                          "Mention at most one teammate. If the question is answered or you need a "
+                          "response from the user, do not @ anyone.\n"
+                          + json.dumps(recent[::-1], ensure_ascii=False))
+                reply = run_turn(self.work, "plan", prompt, lambda detail: self.post(speaker, "Tool", detail))
+                next_speaker = parse_mention(TASK_BLOCK.sub("", reply), names)
+                handoff = next_speaker and next_speaker != speaker and turn < MAX_TURNS
+                self.post(speaker, "Handoff" if handoff else "Chat reply", reply)
+                for task in parse_tasks(reply, names):
+                    self.dispatch_task(task["assignee"], task["goal"])
+                if not handoff:
+                    break
+                speaker = next_speaker
         except Exception as exc:
-            self.post(name, "Stopped", str(exc))
+            self.post(speaker, "Stopped", str(exc))
         finally:
             with self.lock:
                 self.active = ""
+
+    def dispatch_task(self, assignee, goal):
+        with self.lock:
+            with self.db:
+                task_id = self.db.execute("INSERT INTO tasks(assignee, goal, status, work_dir) VALUES (?, ?, 'PENDING', '')",
+                                          (assignee, goal)).lastrowid
+                folder = self.work / f"task-{task_id}"
+                self.db.execute("UPDATE tasks SET work_dir=? WHERE id=?", (str(folder), task_id))
+            try:
+                folder.mkdir()
+                self.post("Group", "TaskDispatch", f"Dispatched Task #{task_id} to {assignee}")
+                self._task_queue.put(task_id)
+            except OSError as exc:
+                self._finish_task(task_id, "FAILED", str(exc))
+        return task_id
+
+    def _task_worker(self):
+        while True:
+            task_id = self._task_queue.get()
+            try:
+                self.run_task(task_id)
+            except Exception as exc:
+                try:
+                    self._finish_task(task_id, "FAILED", str(exc))
+                except Exception:
+                    logging.exception("Could not record failure for task %s", task_id)
+            finally:
+                self._task_queue.task_done()
+
+    def wait_for_tasks(self):
+        self._task_queue.join()
+
+    def run_task(self, task_id):
+        try:
+            with self.lock, self.db:
+                claimed = self.db.execute("UPDATE tasks SET status='RUNNING' WHERE id=? AND status='PENDING'", (task_id,))
+                if claimed.rowcount != 1:
+                    return
+                name, role, goal, folder = self.db.execute("""SELECT assignee, role, goal, work_dir
+                    FROM tasks JOIN people ON people.name=tasks.assignee WHERE tasks.id=?""", (task_id,)).fetchone()
+            prompt = json.dumps({"name": name, "role": role, "goal": goal}, ensure_ascii=False)
+            prompt += ("\nYou are running unattended inside an isolated workspace. "
+                       "Never read or write any path outside the current working directory. "
+                       "Put all temporary files and self-check artifacts inside the current directory.")
+            result = run_turn(Path(folder), "build", prompt, lambda detail: self.post(name, "Tool", f"[Task #{task_id}] {detail}"))
+        except Exception as exc:
+            self._finish_task(task_id, "FAILED", str(exc))
+        else:
+            self._finish_task(task_id, "DONE", result)
+
+    def _finish_task(self, task_id, status, result):
+        with self.lock, self.db:
+            updated = self.db.execute("""UPDATE tasks SET status=?, result=? WHERE id=?
+                                         AND status IN ('PENDING', 'RUNNING')""", (status, result, task_id))
+            if updated.rowcount:
+                self.db.execute("INSERT INTO messages VALUES ('Group', 'TaskResult', ?)",
+                                (f"[Task #{task_id} | {status}] {result}",))
