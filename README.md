@@ -2,7 +2,7 @@
 
 基于 OpenCode CLI 的本地多智能体群聊与任务协作工作台。
 
-![深色工作台：编辑派发入门页任务，前端完成后，结果回到群聊](docs/images/workbench-dark.png)
+![深色工作台：编辑派发入门页任务，前端完成后，结果回到群聊](docs/images/openbot-workbench-dark.png)
 
 ## 核心特性
 
@@ -46,14 +46,14 @@ flowchart TD
 <details>
 <summary>浅色工作台 · 从文件列表打开网页</summary>
 
-![浅色工作台右侧展开了 quickstart 项目，可打开入门网页和清单](docs/images/workspace-light.png)
+![浅色工作台右侧展开了 quickstart 项目，可打开入门网页和清单](docs/images/openbot-workspace-light.png)
 
 </details>
 
 <details>
 <summary>创建群聊 · 给每位成员分配职责</summary>
 
-![建群页中填写了群名，以及编辑、前端和校对三位成员的职责](docs/images/create-room.png)
+![建群页中填写了群名，以及编辑、前端和校对三位成员的职责](docs/images/openbot-create-room.png)
 
 </details>
 
