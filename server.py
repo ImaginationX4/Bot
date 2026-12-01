@@ -1,12 +1,21 @@
+import json
 import os
+import re
+import shutil
+import sqlite3
 import stat
+import time
+from concurrent.futures import Future
+from contextlib import closing
 from heapq import nsmallest
 from operator import itemgetter
 from pathlib import Path
-from threading import Lock
+from threading import RLock
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -22,11 +31,122 @@ class Person(BaseModel):
 
 
 class Group(BaseModel):
+    title: str = ""
     people: list[Person]
 
 
 class Chat(BaseModel):
     text: str
+
+
+class _NewRoom(Room):
+    """Only start consuming tasks after the new room is registered on disk."""
+    def __init__(self, folder):
+        self.registered = Future()
+        super().__init__(folder)
+
+    def _task_worker(self):
+        if self.registered.result():
+            super()._task_worker()
+
+
+class RoomManager:
+    def __init__(self, data_dir: Path):
+        self.root = data_dir.resolve()
+        self.index = self.root / "rooms.json"
+        self.lock = RLock()
+        self._rooms: dict[str, Room] = {}
+        self._entries = {}
+        if self.index.is_file():
+            self._entries = {e["id"]: e for e in json.loads(self.index.read_text(encoding="utf-8"))}
+            return
+        legacy = self.root / "group.db"
+        if legacy.is_file():
+            with closing(sqlite3.connect(legacy.as_uri() + "?mode=ro", uri=True)) as db:
+                if not {"name", "role"} <= {row[1] for row in db.execute("PRAGMA table_info(people)")}:
+                    return
+                people = db.execute("SELECT name, role FROM people ORDER BY rowid").fetchall()
+            if len(people) >= 2:
+                self._register("default", "默认群聊", ".", people)
+
+    def _register(self, room_id, title, rel_dir, people):
+        entry = dict(id=room_id, title=title, rel_dir=rel_dir, created_at=time.time(),
+                     people=[dict(name=n, role=r) for n, r in people])
+        tmp = self.index.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps([*self._entries.values(), entry], ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.index)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._entries[room_id] = entry
+
+    def list_rooms(self):
+        with self.lock:
+            result = []
+            for entry in sorted(self._entries.values(), key=itemgetter("created_at"), reverse=True):
+                item = {k: entry[k] for k in ("id", "title", "people", "created_at")}
+                active, running = "", 0
+                room = self._rooms.get(entry["id"])
+                if room is not None:
+                    with room.lock:
+                        active = room.active
+                        running = room.db.execute("SELECT count(*) FROM tasks WHERE status='RUNNING'").fetchone()[0]
+                result.append(dict(item, active=active, running_tasks=running))
+            return result
+
+    def get_room(self, room_id):
+        with self.lock:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", room_id):
+                raise KeyError(room_id)
+            entry = self._entries[room_id]
+            expected = "." if room_id == "default" else "rooms/" + room_id
+            folder = self.root / expected
+            if entry["rel_dir"] != expected or folder.resolve() != folder:
+                raise KeyError(room_id)
+            if any(p.resolve() != p for p in (folder / "work", folder / "group.db")):
+                raise KeyError(room_id)
+            if room_id not in self._rooms:
+                if not (folder / "group.db").is_file():
+                    raise KeyError(room_id)
+                self._rooms[room_id] = Room(folder)
+            return self._rooms[room_id]
+
+    def title(self, room_id):
+        with self.lock:
+            return self._entries[room_id]["title"]
+
+    def create_room(self, people, title=""):
+        with self.lock:
+            parent = self.root / "rooms"
+            if parent.resolve() != parent:
+                raise ValueError("群聊目录无效。")
+            parent.mkdir(parents=True, exist_ok=True)
+            while True:
+                room_id = uuid4().hex[:8]
+                folder = parent / room_id
+                if room_id in self._entries:
+                    continue
+                try:
+                    folder.mkdir()
+                    break
+                except FileExistsError:
+                    continue
+            room = None
+            try:
+                room = _NewRoom(folder)
+                room.create(people)
+                members = room.snapshot()[0]
+                self._register(room_id, title.strip() or " · ".join(n for n, _ in members), "rooms/" + room_id, members)
+            except Exception:
+                if room is not None:
+                    room.registered.set_result(False)
+                    room._worker_thread.join()
+                    room.db.close()
+                shutil.rmtree(folder)
+                raise
+            self._rooms[room_id] = room
+            room.registered.set_result(True)
+            return room_id
 
 
 def private(name):
@@ -62,45 +182,58 @@ def inventory(root):
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
     api = FastAPI(title="OpenBot")
-    init_lock = Lock()
+    init_lock = RLock()
 
-    def get_room():
-        # Importing server must not migrate the default database or launch its worker.
+    def manager():
         with init_lock:
-            if not hasattr(api.state, "room"):
-                api.state.room = Room(data_dir if data_dir is not None else ROOT / "group-data")
-            return api.state.room
+            if not hasattr(api.state, "manager"):
+                api.state.manager = RoomManager(data_dir if data_dir is not None else ROOT / "group-data")
+            return api.state.manager
 
-    @api.get("/api/state")
-    def state():
-        room = get_room()
+    def get_room(room_id):
+        try:
+            return manager().get_room(room_id)
+        except KeyError:
+            raise HTTPException(404, "找不到这个群聊。") from None
+
+    @api.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"detail": "请求参数无效。"}, status_code=400)
+
+    @api.get("/api/rooms")
+    def list_rooms():
+        return {"brand": api.title, "rooms": manager().list_rooms()}
+
+    @api.get("/api/rooms/{room_id}/state")
+    def state(room_id: str):
+        room = get_room(room_id)
         people, messages, active, tasks = room.snapshot()
         projects, files = inventory(room.work)
-        return {"brand": api.title, "active": active,
+        return {"brand": api.title, "room_id": room_id, "title": manager().title(room_id), "active": active,
                 "people": [dict(name=n, role=r, is_leader=i == 0) for i, (n, r) in enumerate(people)],
                 "messages": [dict(id=i, name=n, kind=k, body=b) for i, (n, k, b) in enumerate(messages, 1)],
                 "tasks": [{key: row[key] for key in TASK_FIELDS} for row in tasks],
                 "workspace_projects": projects, "workspace_files": files}
 
-    @api.post("/api/group", status_code=201)
+    @api.post("/api/rooms", status_code=201)
     def group(body: Group):
         try:
-            get_room().create([(p.name, p.role) for p in body.people])
+            room_id = manager().create_room([(p.name, p.role) for p in body.people], body.title)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return state()
+        return state(room_id)
 
-    @api.post("/api/chat", status_code=202)
-    def chat(body: Chat):
+    @api.post("/api/rooms/{room_id}/chat", status_code=202)
+    def chat(room_id: str, body: Chat):
         try:
-            get_room().start(body.text)
+            get_room(room_id).start(body.text)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
-    @api.get("/workspace/{file_path:path}", response_class=FileResponse)
-    def preview(file_path: str):
-        root = get_room().work.resolve()
+    @api.get("/workspace/{room_id}/{file_path:path}", response_class=FileResponse)
+    def preview(room_id: str, file_path: str):
+        root = get_room(room_id).work.resolve()
         parts = file_path.replace("\\", "/").split("/")
         if (Path(file_path).anchor or any(private(p) for p in parts)
                 or (os.name == "nt" and any(":" in p or p.endswith((" ", ".")) for p in parts))):

@@ -48,12 +48,12 @@ summary::-webkit-details-marker { display: none; }
 .setup-title h1 { font-size: 38px; line-height: 1.1; letter-spacing: -.06em; font-weight: 650; }
 .setup-title p { margin-top: 8px; color: var(--text-secondary); }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-legend { width: 100%; padding: 0 0 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border-hairline); font-weight: 600; }
+.roster-heading { width: 100%; padding: 0 0 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border-hairline); font-weight: 600; }
 .count { float: right; color: var(--text-secondary); font-size: 12px; font-weight: 400; }
 .member-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; gap: 9px; align-items: center; margin-bottom: 8px; }
 .labels, .name-field small { font-size: 12px; color: var(--text-secondary); }
-.member-row input { border: 1px solid var(--border-hairline); border-radius: 9px; padding: 10px 12px; background: var(--bg-elevated); }
-.member-row input:focus, .composer:focus-within { outline: none; border-color: var(--border-focus); }
+.member-row input, .group-title input { border: 1px solid var(--border-hairline); border-radius: 9px; padding: 10px 12px; background: var(--bg-elevated); }
+.member-row input:focus, .group-title input:focus, .composer:focus-within { outline: none; border-color: var(--border-focus); }
 .name-field { position: relative; min-width: 0; }
 .name-field:has(small) input { padding-right: 62px; }
 .name-field small { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); padding: 0 5px;
@@ -136,4 +136,31 @@ legend { width: 100%; padding: 0 0 12px; margin-bottom: 14px; border-bottom: 1px
   #inspector { position: absolute; z-index: 1; inset: 0 0 0 auto; width: min(360px, 100%); }
   .stream { padding: 0 14px; } .composer-wrap { width: calc(100% - 24px); padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .setup-card { padding: 26px 18px; } .setup { padding: 10px; } .member-row { gap: 6px; grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr) 24px; }
+}
+
+.room-shell, .room-content { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; }
+.room-content { flex-direction: column; }
+.room-sidebar { width: 240px; flex: none; display: flex; flex-direction: column; background: var(--bg-surface); border-right: 1px solid var(--border-hairline); }
+.sidebar-brand { display: flex; align-items: center; justify-content: space-between; height: 56px; padding: 0 14px; }
+.sidebar-brand .icon-btn, .open-rooms .icon { transform: scaleX(-1); }
+.new-room { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 12px; padding: 10px; border-radius: 999px; color: var(--accent-text); background: var(--accent-primary); font-weight: 600; }
+.new-room:hover { background: var(--accent-hover); }
+.room-sidebar nav { padding: 0 8px 12px; overflow-y: auto; }
+.room-sidebar nav button { display: block; width: 100%; text-align: left; padding: 10px 12px; margin: 2px 0; border-radius: 9px; }
+.room-sidebar nav button:hover { background: var(--bg-hover); }
+.room-sidebar nav button[aria-current=page] { background: var(--bg-elevated); outline: 1px solid var(--border-hairline); }
+.room-item-title { display: flex; align-items: center; gap: 7px; }
+.room-item-title strong, .room-sidebar small, .room-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.room-sidebar small { display: block; color: var(--text-secondary); margin-top: 3px; }
+.room-name { max-width: 32%; }
+.open-rooms { position: absolute; left: 10px; top: 12px; z-index: 2; background: var(--bg-surface); }
+.sidebar-closed .topbar { padding-left: 50px; }
+.setup-card { position: relative; }
+.group-title { display: grid; gap: 6px; margin-bottom: 20px; }
+.cancel-room, .reuse-members { color: var(--text-secondary); font-size: 12px; }
+.cancel-room { position: absolute; right: 14px; top: 12px; }
+.reuse-members { display: block; margin-bottom: 12px; padding: 4px 8px; border: 1px solid var(--border-hairline); border-radius: 6px; }
+@media (max-width: 999px) {
+  .room-sidebar { position: absolute; z-index: 3; inset: 0 auto 0 0; width: min(240px, 90%); }
+  .room-content .setup { padding-block: 52px; }
 }

@@ -21,7 +21,7 @@ function fileSize(size) {
   return (size / 1048576).toFixed(1) + " MB";
 }
 
-function FileTree({ files }) {
+function FileTree({ roomId, files }) {
   const groups = new Map();
   for (const file of files) {
     if (!groups.has(file.project)) groups.set(file.project, []);
@@ -30,13 +30,13 @@ function FileTree({ files }) {
   return Array.from(groups, ([project, entries]) => <details className="project" key={project} open>
     <summary><Icon name="chevron" /><Icon name="folder" /><span>{project}{entries[0].path !== project && "/"}</span></summary>
     {entries.map(({ path, size }) => <a key={path} title={path} target="_blank" rel="noopener noreferrer"
-      href={"/workspace/" + path.split("/").map(encodeURIComponent).join("/")}>
+      href={"/workspace/" + encodeURIComponent(roomId) + "/" + path.split("/").map(encodeURIComponent).join("/")}>
       <Icon name="file" /><span>{path.startsWith(project + "/") ? path.slice(project.length + 1) : path}</span>
       <small>{fileSize(size)}</small><Icon name="external" /></a>)}
   </details>);
 }
 
-export default function RightPanel({ open, tasks, files }) {
+export default function RightPanel({ open, roomId, tasks, files }) {
   const [tab, setTab] = useState("任务");
   const isTasks = tab === "任务";
   return <aside id="inspector" aria-label="工作区" hidden={!open}>
@@ -44,6 +44,6 @@ export default function RightPanel({ open, tasks, files }) {
       <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>{name} <span>({count})</span></button>)}</nav>
     <div className="panel-body" key={tab}>{(isTasks ? tasks : files).length === 0
       ? <div className="empty-panel"><Icon name={isTasks ? "tasks" : "folder"} /><p>{isTasks ? "暂无任务" : "工作区暂无文件"}</p></div>
-      : isTasks ? tasks.map(task => <TaskCard key={task.id} task={task} />) : <FileTree files={files} />}</div>
+      : isTasks ? tasks.map(task => <TaskCard key={task.id} task={task} />) : <FileTree roomId={roomId} files={files} />}</div>
   </aside>;
 }

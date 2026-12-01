@@ -13,6 +13,7 @@ async function request(path, { signal, body } = {}) {
   return response.json();
 }
 
-export const getState = signal => request("state", { signal });
-export const createGroup = people => request("group", { body: { people } });
-export const sendChat = text => request("chat", { body: { text } });
+export const listRooms = signal => request("rooms", { signal });
+export const createRoom = (title, people) => request("rooms", { body: { title, people } });
+export const getRoomState = (roomId, signal) => request("rooms/" + encodeURIComponent(roomId) + "/state", { signal });
+export const sendRoomChat = (roomId, text) => request("rooms/" + encodeURIComponent(roomId) + "/chat", { body: { text } });
