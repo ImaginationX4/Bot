@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock, current_thread
 from unittest.mock import patch
 
-from room import Room, parse_tasks, run_turn
+from room import Room, find_disallowed_path, list_workspace_projects, parse_tasks, run_turn
 
 
 def block(body):
@@ -33,8 +33,7 @@ class TaskDispatch(unittest.TestCase):
         self.assertEqual(parse_tasks(reply, names), [first, second])
 
     def test_run_turn_sets_private_temp_for_child_only(self):
-        folder = self.folder / "work" / "task-1"
-        folder.mkdir()
+        folder = self.room.work
         keys = ("TEMP", "TMP", "TMPDIR")
         parent_temp = {key: str(self.folder) for key in keys}
         with patch.dict(os.environ, {**parent_temp, "GROKBOT_TEST_MARKER": "inherited"}), \
@@ -79,11 +78,14 @@ class TaskDispatch(unittest.TestCase):
             finally:
                 release.set()
                 self.room.wait_for_tasks()
-        folder = self.folder / "work" / "task-1"
+        folder = self.room.work
         self.assertTrue(folder.is_dir())
+        self.assertFalse((folder / "task-1").exists())
         boundary = ("You are running unattended inside an isolated workspace. "
                     "Never read or write any path outside the current working directory. "
-                    "Put all temporary files and self-check artifacts inside the current directory.")
+                    "Put all temporary files and self-check artifacts inside the current directory.\n"
+                    "The current directory is the shared workspace root. Work in the project subfolder "
+                    "using the relative paths specified in the goal.")
         self.assertEqual(builds, [(folder, "build", {"name": "Coder", "role": "developer", "goal": goal}, boundary)])
         _, messages, _, tasks = self.room.snapshot()
         self.assertEqual((tasks[0]["status"], tasks[0]["result"], tasks[0]["work_dir"]), ("DONE", "Report ready", str(folder)))
@@ -98,6 +100,75 @@ class TaskDispatch(unittest.TestCase):
         self.assertEqual((tasks[0]["status"], tasks[0]["result"]), ("FAILED", "build failed"))
         self.assertIn(("Group", "TaskResult", "[Task #1 | FAILED] build failed"), messages)
 
+    def test_disallowed_paths_and_safe_text(self):
+        for path in [r"C:\Users\a\Desktop\site", "D:/proj", "../secret", r"..\secret", "site/../config",
+                     r"site\..", "..", "~/test", r"~\test", r"\\server\share\site",
+                     "/Users/a/b", "/home/a", "/etc/hosts", "/tmp/file", "/var/log"]:
+            with self.subTest(path=path):
+                self.assertEqual(find_disallowed_path(f'Write to "{path}"'), path)
+        for goal in ["grokbot-site/css/style.css", "A/B test", "src/home/page", "site/.../foo",
+                     "file..txt", "theme~/style.css", "https://example.com/a/b",
+                     "HTTPS://example.com/a/../b?ref=D:/proj", "See https://example.com/~/etc/hosts"]:
+            with self.subTest(goal=goal):
+                self.assertIsNone(find_disallowed_path(goal))
+        self.assertEqual(find_disallowed_path("Read https://example.com/a/b then write /tmp/data"), "/tmp/data")
+
+    def test_rejected_task_never_enqueues_and_other_blocks_can_dispatch(self):
+        bad = block(json.dumps({"assignee": "Coder", "goal": r"Build in C:\Users\a\Desktop\site"}))
+        good = block(json.dumps({"assignee": "Coder", "goal": "Build project-name/index.html"}))
+        with patch("room.Thread.start", lambda chat: chat.run()), patch.object(self.room._task_queue, "put") as enqueue:
+            with patch("room.run_turn", return_value=bad):
+                self.room.start("Build the site")
+            _, messages, active, tasks = self.room.snapshot()
+            self.assertEqual((active, tasks), ("", []))
+            enqueue.assert_not_called()
+            name, kind, message = messages[-1]
+            self.assertEqual((name, kind), ("Group", "TaskRejected"))
+            self.assertIn("outside the workspace", message)
+            self.assertIn("project-name/index.html", message)
+            with patch("room.run_turn", side_effect=[bad + "\n" + good + "\n@Coder", "Understood"]):
+                self.room.start("Try again")
+            enqueue.assert_called_once_with(1)
+            _, messages, _, tasks = self.room.snapshot()
+            self.assertEqual([t["goal"] for t in tasks], ["Build project-name/index.html"])
+            self.assertEqual(messages[-1], ("Coder", "Chat reply", "Understood"))
+
+    def test_shared_workspace_handoff_and_inventory(self):
+        root = self.room.work
+        (root / ".tmp").mkdir()
+        (root / ".hidden").touch()
+        (root / "opencode.jsonl").touch()
+        self.assertEqual(list_workspace_projects(root), [])
+        with patch("room.Thread.start", lambda chat: chat.run()), patch("room.run_turn", return_value="Ready") as chat:
+            self.room.start("What is here?")
+            self.assertIn("Workspace directories/files: (empty)", chat.call_args.args[2])
+
+        def build(folder, mode, prompt, show_tool):
+            page = folder / "grokbot-site" / "index.html"
+            goal = json.loads(prompt.splitlines()[0])["goal"]
+            if goal == "Create grokbot-site/index.html":
+                page.parent.mkdir()
+                page.write_text("draft", encoding="utf-8")
+            else:
+                page.write_text(page.read_text(encoding="utf-8") + " revised", encoding="utf-8")
+            return "Done"
+
+        with patch("room.run_turn", side_effect=build) as model:
+            self.room.dispatch_task("Coder", "Create grokbot-site/index.html")
+            self.room.dispatch_task("Lead", "Revise grokbot-site/index.html")
+            self.room.wait_for_tasks()
+        self.assertEqual([c.args[:2] for c in model.call_args_list], [(root, "build")] * 2)
+        self.assertEqual([(t["work_dir"], t["status"]) for t in self.room.snapshot()[3]], [(str(root), "DONE")] * 2)
+        self.assertEqual((root / "grokbot-site" / "index.html").read_text(encoding="utf-8"), "draft revised")
+        (root / "README.txt").touch()
+        self.assertEqual(list_workspace_projects(root), ["README.txt", "grokbot-site/"])
+        with patch("room.Thread.start", lambda chat: chat.run()), patch("room.run_turn", return_value="Found it") as chat:
+            self.room.start("What is here now?")
+            prompt = chat.call_args.args[2]
+            self.assertIn("Workspace directories/files: README.txt, grokbot-site/", prompt)
+            self.assertIn("All tasks share one workspace root.", prompt)
+            self.assertIn("NEVER put absolute paths", prompt)
+
     def test_builds_run_fifo_without_overlap(self):
         events = []
         lock = Lock()
@@ -106,7 +177,7 @@ class TaskDispatch(unittest.TestCase):
 
         def build(folder, agent, prompt, show_tool):
             nonlocal active
-            task_id = int(folder.name.removeprefix("task-"))
+            task_id = {"First": 1, "Second": 2}[json.loads(prompt.splitlines()[0])["goal"]]
             with lock:
                 active += 1
                 self.assertLessEqual(active, 1)

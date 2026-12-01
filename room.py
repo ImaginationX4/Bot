@@ -12,7 +12,34 @@ from pathlib import Path
 from threading import RLock, Thread, Timer
 
 MAX_TURNS = 5
+MAX_WAKE_DEPTH = 3
 TASK_BLOCK = re.compile(r"```task(?=\s)((?:(?!```).)*)```(?!\w)", re.DOTALL)
+
+
+class TaskTimeout(RuntimeError):
+    pass
+
+
+class DisallowedTaskPath(ValueError):
+    pass
+
+
+def find_disallowed_path(goal: str) -> str | None:
+    # URL paths and query strings can contain the same segments as local paths.
+    local_text = re.sub(r"""https?://[^\s<>"'\x60\\，。；、“”‘’（）]+""", " ", goal, flags=re.IGNORECASE)
+    for token in re.findall(r"""[^\s<>"'\x60()[\]{},;=，。；、：“”‘’（）]+""", local_text):
+        windows = re.search(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|^\\\\[^\\/]+[\\/][^\\/]+", token)
+        if windows:
+            return token[windows.start():]
+        if ".." in token.replace("\\", "/").split("/") or token.startswith(
+                ("~/", "~\\", "/Users/", "/home/", "/etc/", "/tmp/", "/var/")):
+            return token
+    return None
+
+
+def list_workspace_projects(work_root: Path) -> list[str]:
+    return sorted(entry.name + ("/" if entry.is_dir() else "") for entry in work_root.iterdir()
+                  if not entry.name.startswith(".") and entry.name != "opencode.jsonl")
 
 
 def parse_tasks(text: str, member_names: list[str]) -> list[dict]:
@@ -48,7 +75,8 @@ def run_turn(folder, agent, prompt, show_tool):
     if not command:
         raise RuntimeError("Install OpenCode and add it to PATH.")
     native = Path(command).parent / "node_modules/opencode-ai/bin/opencode.exe"
-    args = [str(native) if native.is_file() else command, "run", "--format", "json", "--agent", agent]
+    args = [str(native) if native.is_file() else command, "run", "--format", "json", "--agent", agent,
+            "--model", "deepseek/deepseek-v4-pro"]
     tmp_dir = Path(folder) / ".tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = str(tmp_dir.resolve())
@@ -128,7 +156,8 @@ def run_turn(folder, agent, prompt, show_tool):
         if recent_lines:
             details.extend(["Last raw events:", *recent_lines])
         details.append(f"Full log: {log_path}")
-        raise RuntimeError("\n".join(details))
+        error_type = TaskTimeout if timed_out else RuntimeError
+        raise error_type("\n".join(details))
     return reply
 
 
@@ -138,6 +167,7 @@ class Room:
         self.work.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self.active = ""
+        self._pending_wakes = deque()
         self.db = sqlite3.connect(folder / "group.db", check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=5000")
@@ -147,9 +177,16 @@ class Room:
             id INTEGER PRIMARY KEY AUTOINCREMENT, assignee TEXT NOT NULL, goal TEXT NOT NULL,
             status TEXT NOT NULL, result TEXT DEFAULT '', work_dir TEXT NOT NULL)""")
         with self.db:
-            self.db.execute("""UPDATE tasks SET status='FAILED', result='App restarted before task finished.'
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}
+            for name, definition in (("assigner", "TEXT"), ("depth", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("parent_id", "INTEGER"), ("failure_kind", "TEXT")):
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+            self.db.execute("""UPDATE tasks SET status='FAILED', result='App restarted before task finished.', failure_kind='restart'
                                WHERE status IN ('PENDING', 'RUNNING')""")
-        last = self.db.execute("""SELECT kind FROM messages WHERE kind NOT IN ('TaskDispatch', 'TaskResult', 'Tool')
+        # TaskWake starts a conversation. Worker notifications do not change its restart status.
+        last = self.db.execute("""SELECT kind FROM messages WHERE kind NOT IN ('TaskDispatch', 'TaskRejected', 'TaskResult', 'Tool')
                                   ORDER BY rowid DESC LIMIT 1""").fetchone()
         if last and last[0] not in ("Final result", "Chat reply", "Stopped"):
             self.post("Group", "Stopped", "The app closed before the conversation finished.")
@@ -196,9 +233,11 @@ class Room:
                 self.post("Group", "Stopped", str(exc))
                 raise
 
-    def run(self, people, speaker):
+    def run(self, people, speaker, wake=None):
         roles = dict(people)
         names = list(roles)
+        depth = wake["depth"] + 1 if wake is not None else 0
+        parent_id = wake["id"] if wake is not None else None
         try:
             for turn in range(1, MAX_TURNS + 1):
                 with self.lock:
@@ -207,9 +246,27 @@ class Room:
                                                ORDER BY rowid DESC LIMIT 20""").fetchall()
                     tasks = self.db.execute("SELECT id, assignee, status, goal FROM tasks ORDER BY id DESC LIMIT 10").fetchall()
                 board = "\n".join(f"[Task #{i} | {name} | {status}] {goal}" for i, name, status, goal in tasks)
+                workspace = ", ".join(list_workspace_projects(self.work)) or "(empty)"
+                follow_up = ""
+                if wake is not None and turn == 1:
+                    follow_up = (f"Task #{parent_id} that you assigned to {wake['assignee']} has finished with status {wake['status']}.\n"
+                                 f"Goal: {wake['goal']}\nResult: {wake['result']}\n"
+                                 "You assigned this task, so you own the follow-up. If the work meets the goal, summarize it "
+                                 "for the user and do not @ anyone. If it needs changes, assign a rework task. If a teammate "
+                                 "should check it, @ them.\n"
+                                 "Check the current task board first: do not duplicate tasks that are already PENDING or RUNNING; "
+                                 "if sibling tasks are still in progress, briefly acknowledge this result and do not @ anyone "
+                                 "unless immediate action is needed.\n")
+                    if wake["failure_kind"] == "timeout":
+                        follow_up += ("The task ran out of time. It is probably too large or too vague. Consider splitting "
+                                      "it into smaller tasks or making the goal more specific.\n")
                 prompt = (f"You are {speaker}. Your role is {roles[speaker]}.\n"
                           f"Group members and roles: {json.dumps(roles, ensure_ascii=False)}\n"
-                          f"Recent tasks:\n{board}\n"
+                          f"Workspace directories/files: {workspace}\n"
+                          "All tasks share one workspace root. Put each distinct project in its own subfolder "
+                          "using relative paths (e.g., grokbot-site/index.html).\n"
+                          "NEVER put absolute paths (like C:\\... or Desktop), .., or ~ in any task goal.\n"
+                          f"Recent tasks:\n{board}\n{follow_up}"
                           'To assign hands-on work, append a task block at the end of your reply:\n'
                           '```task\n{"assignee": "member name", "goal": "specific goal"}\n```\n'
                           "Write one chat reply. Only discuss; do not use tools or perform tasks. "
@@ -222,7 +279,10 @@ class Room:
                 handoff = next_speaker and next_speaker != speaker and turn < MAX_TURNS
                 self.post(speaker, "Handoff" if handoff else "Chat reply", reply)
                 for task in parse_tasks(reply, names):
-                    self.dispatch_task(task["assignee"], task["goal"])
+                    try:
+                        self.dispatch_task(task["assignee"], task["goal"], assigner=speaker, depth=depth, parent_id=parent_id)
+                    except DisallowedTaskPath:
+                        continue  # The rejection is already in chat. Process the remaining task blocks.
                 if not handoff:
                     break
                 speaker = next_speaker
@@ -230,21 +290,24 @@ class Room:
             self.post(speaker, "Stopped", str(exc))
         finally:
             with self.lock:
-                self.active = ""
+                thread = self._reserve_next_wake_locked()
+            self._launch_wake(thread)
 
-    def dispatch_task(self, assignee, goal):
+    def dispatch_task(self, assignee, goal, assigner=None, depth=0, parent_id=None):
+        blocked = find_disallowed_path(goal)
+        if blocked is not None:
+            reason = (f"Task for {assignee} blocked: the goal contains a path outside the workspace ({blocked}). "
+                      "Use a workspace-relative path, e.g., project-name/index.html.")
+            self.post("Group", "TaskRejected", reason)
+            raise DisallowedTaskPath(reason)
         with self.lock:
             with self.db:
-                task_id = self.db.execute("INSERT INTO tasks(assignee, goal, status, work_dir) VALUES (?, ?, 'PENDING', '')",
-                                          (assignee, goal)).lastrowid
-                folder = self.work / f"task-{task_id}"
-                self.db.execute("UPDATE tasks SET work_dir=? WHERE id=?", (str(folder), task_id))
-            try:
-                folder.mkdir()
-                self.post("Group", "TaskDispatch", f"Dispatched Task #{task_id} to {assignee}")
-                self._task_queue.put(task_id)
-            except OSError as exc:
-                self._finish_task(task_id, "FAILED", str(exc))
+                task_id = self.db.execute("""INSERT INTO tasks(assignee, goal, status, work_dir, assigner, depth, parent_id)
+                                             VALUES (?, ?, 'PENDING', ?, ?, ?, ?)""",
+                                          (assignee, goal, str(self.work), assigner, depth, parent_id)).lastrowid
+                self.db.execute("INSERT INTO messages VALUES ('Group', 'TaskDispatch', ?)",
+                                (f"Dispatched Task #{task_id} to {assignee}",))
+            self._task_queue.put(task_id)
         return task_id
 
     def _task_worker(self):
@@ -274,17 +337,66 @@ class Room:
             prompt = json.dumps({"name": name, "role": role, "goal": goal}, ensure_ascii=False)
             prompt += ("\nYou are running unattended inside an isolated workspace. "
                        "Never read or write any path outside the current working directory. "
-                       "Put all temporary files and self-check artifacts inside the current directory.")
+                       "Put all temporary files and self-check artifacts inside the current directory.\n"
+                       "The current directory is the shared workspace root. Work in the project subfolder "
+                       "using the relative paths specified in the goal.")
             result = run_turn(Path(folder), "build", prompt, lambda detail: self.post(name, "Tool", f"[Task #{task_id}] {detail}"))
+        except TaskTimeout as exc:
+            self._finish_task(task_id, "FAILED", str(exc), failure_kind="timeout")
         except Exception as exc:
             self._finish_task(task_id, "FAILED", str(exc))
         else:
             self._finish_task(task_id, "DONE", result)
 
-    def _finish_task(self, task_id, status, result):
-        with self.lock, self.db:
-            updated = self.db.execute("""UPDATE tasks SET status=?, result=? WHERE id=?
-                                         AND status IN ('PENDING', 'RUNNING')""", (status, result, task_id))
-            if updated.rowcount:
+    def _finish_task(self, task_id, status, result, failure_kind=None):
+        if status == "FAILED" and failure_kind is None:
+            failure_kind = "error"
+        with self.lock:
+            with self.db:
+                updated = self.db.execute("""UPDATE tasks SET status=?, result=?, failure_kind=?
+                    WHERE id=? AND status IN ('PENDING', 'RUNNING')""", (status, result, failure_kind, task_id))
+                if not updated.rowcount:
+                    return
+                cursor = self.db.cursor()
+                cursor.row_factory = sqlite3.Row
+                task = cursor.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                body = f"[Task #{task_id} | {status}] {result}"
+                wake = task["assigner"] is not None
+                if wake and failure_kind == "error":
+                    wake = False
+                    body += "\n(No automatic follow-up: this failure needs the user.)"
+                elif wake and task["depth"] >= MAX_WAKE_DEPTH:
+                    wake = False
+                    body += "\n(Automatic follow-up limit reached; waiting for the user.)"
                 self.db.execute("INSERT INTO messages VALUES ('Group', 'TaskResult', ?)",
-                                (f"[Task #{task_id} | {status}] {result}",))
+                                (body,))
+            if not wake:
+                return
+            self._pending_wakes.append(task)
+            if self.active:
+                return
+            thread = self._reserve_next_wake_locked()
+        self._launch_wake(thread)
+
+    def _reserve_next_wake_locked(self):
+        while self._pending_wakes:
+            task = self._pending_wakes.popleft()
+            speaker = task["assigner"]
+            people = self.db.execute("SELECT name, role FROM people ORDER BY rowid").fetchall()
+            if speaker not in dict(people):
+                continue
+            self.post("Group", "TaskWake", f"Waking {speaker} for Task #{task['id']}")
+            self.active = f"{speaker} · Chat"
+            return Thread(target=self.run, args=(people, speaker, task), daemon=True)
+        self.active = ""
+        return None
+
+    def _launch_wake(self, thread):
+        while thread is not None:
+            try:
+                thread.start()
+                return
+            except RuntimeError as exc:
+                with self.lock:
+                    self.post("Group", "Stopped", str(exc))
+                    thread = self._reserve_next_wake_locked()

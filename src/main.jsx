@@ -1,137 +1,75 @@
-import React, { Fragment, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api } from "./api";
-import Tasks from "./Tasks";
+import { getState, sendChat } from "./api";
+import GroupSetup from "./GroupSetup";
+import { ChatStream, Composer } from "./ChatStream";
+import RightPanel from "./RightPanel";
+import { Icon, Logo, ThemeToggle } from "./icons";
 import "./style.css";
 
-function Avatar({ bot }) {
-  return <span className={"avatar tone-" + bot.id % 3} aria-hidden="true">{Array.from(bot.name)[0]}</span>;
-}
-
-function Profile({ bot, busy, setBusy, onSave, onCancel }) {
-  const [error, setError] = useState("");
-  async function save(event) {
-    event.preventDefault();
-    const values = Object.fromEntries(new FormData(event.currentTarget));
-    if (Object.values(values).some(value => !value.trim())) {
-      setError("请填写名称、角色和系统提示词。");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      onSave(await api(bot ? "/bots/" + bot.id : "/bots", bot ? "PUT" : "POST", values));
-    } catch (err) { setError(err.message); }
-    finally { setBusy(false); }
-  }
-  return <section className="profile">
-    <h1>{bot ? "编辑档案" : "创建 Bot"}</h1>
-    <form onSubmit={save}>
-      <label>名称<input name="name" defaultValue={bot?.name} placeholder="例如 Researcher" required /></label>
-      <label>角色<input name="role" defaultValue={bot?.role} placeholder="例如研究员" required /></label>
-      <div className="field"><label htmlFor="system-prompt">系统提示词</label>
-        <textarea id="system-prompt" name="system_prompt" defaultValue={bot?.system_prompt} rows="5"
-          placeholder="说明这个 Bot 应该怎样回答问题" required /></div>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="actions"><button className="primary" disabled={busy}>保存 Bot</button>
-        {onCancel && <button type="button" disabled={busy} onClick={onCancel}>取消</button>}</div>
-    </form>
-  </section>;
-}
-
-function Message({ name, text, mine }) {
-  return <article className={mine ? "message mine" : "message"}>
-    <strong>{name}</strong><div className="bubble">{text}</div>
-  </article>;
-}
-
-function Chat({ bot, busy, setBusy, onEdit }) {
-  const path = "/bots/" + bot.id + "/chat";
-  const [turns, setTurns] = useState(null);
-  const [draft, setDraft] = useState("");
-  const [error, setError] = useState("");
-  const scroll = useRef(null);
-  function load() {
-    setError("");
-    api(path).then(setTurns).catch(err => setError(err.message));
-  }
-  useEffect(load, [path]);
-  useEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [turns, busy]);
-  async function send(event) {
-    event.preventDefault();
-    if (busy || !turns || !draft.trim()) return;
-    setBusy(true);
-    setError("");
-    try {
-      const turn = await api(path, "POST", { text: draft.trim() });
-      setTurns(previous => [...previous, turn]);
-      setDraft("");
-    } catch (err) { setError(err.message); }
-    finally { setBusy(false); }
-  }
-  return <section className="chat">
-    <header><Avatar bot={bot} /><div className="identity"><h1>{bot.name}</h1><p>{bot.role}</p></div>
-      <button onClick={onEdit} disabled={busy}>编辑档案</button></header>
-    <div className="transcript" ref={scroll} role="log" aria-label="聊天记录">
-      {!turns && !error && <p className="hint">正在读取聊天记录…</p>}
-      {turns?.length === 0 && !busy && <p className="hint">给 {bot.name} 发第一条消息。</p>}
-      {turns?.map((turn, i) => <Fragment key={i}>
-        <Message name="你" text={turn.question} mine /><Message name={bot.name} text={turn.answer} />
-      </Fragment>)}
-      {busy && <><Message name="你" text={draft.trim()} mine /><p role="status">{bot.name} 正在回复…</p></>}
-    </div>
-    <form className="composer" onSubmit={send}>
-      {error && <p className="error" role="alert">{error} {!turns && <button type="button" onClick={load}>重试</button>}</p>}
-      <div className="input-row"><textarea aria-label="消息" placeholder={"给 " + bot.name + " 发消息"}
-        rows="2" value={draft} disabled={busy || !turns} onChange={e => setDraft(e.target.value)} />
-        <button className="primary" disabled={busy || !turns || !draft.trim()}>发送 ↑</button></div>
-    </form>
-  </section>;
-}
-
 function App() {
-  const [bots, setBots] = useState(null);
-  const [selected, setSelected] = useState(null);
-  const [editing, setEditing] = useState(false);
-  const [tasksOpen, setTasksOpen] = useState(location.hash === "#tasks");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const bot = bots?.find(item => item.id === selected);
-  useEffect(() => {
-    const followHash = () => setTasksOpen(location.hash === "#tasks");
-    window.addEventListener("hashchange", followHash);
-    return () => window.removeEventListener("hashchange", followHash);
+  const [state, setState] = useState(null);
+  const [syncError, setSyncError] = useState("");
+  const [sendError, setSendError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [open, setOpen] = useState(() => window.matchMedia("(min-width: 800px)").matches);
+  const input = useRef(null);
+  const pending = useRef(null);
+
+  const refresh = useCallback(async (replace = false) => {
+    if (pending.current && !replace) return;
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    try {
+      const snapshot = await getState(controller.signal);
+      if (!controller.signal.aborted) { setState(snapshot); setSyncError(""); }
+    } catch (err) { if (!controller.signal.aborted) setSyncError(err.message); }
+    finally { if (pending.current === controller) pending.current = null; }
   }, []);
-  function open(id) { setSelected(id); setEditing(false); if (location.hash) location.hash = ""; }
-  function load() {
-    setError("");
-    api("/bots").then(items => { setBots(items); setSelected(items[0]?.id ?? null); }).catch(err => setError(err.message));
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => { clearInterval(timer); pending.current?.abort(); };
+  }, [refresh]);
+
+  function mention(name) {
+    const el = input.current;
+    const before = draft.slice(0, el.selectionStart);
+    const prefix = before + (before && !/\s$/.test(before) ? " " : "") + "@" + name + " ";
+    setDraft(prefix + draft.slice(el.selectionEnd));
+    el.focus();
+    requestAnimationFrame(() => el.setSelectionRange(prefix.length, prefix.length));
   }
-  useEffect(load, []);
-  function saved(item) {
-    setBots(items => bot ? items.map(old => old.id === item.id ? item : old) : [...items, item]);
-    open(item.id);
+  async function send() {
+    if (state.active || sending || !draft.trim()) return;
+    setSending(true);
+    setSendError("");
+    try {
+      await sendChat(draft.trim());
+      setDraft(current => current === draft ? "" : current);
+      await refresh(true);
+    } catch (err) { setSendError(err.message); }
+    finally { setSending(false); }
   }
-  return <div className="workspace">
-    <aside><div className="brand"><span className="mark" aria-hidden="true">••</span>GrokBot</div>
-      <button className="task-link" disabled={busy} aria-current={tasksOpen ? "page" : undefined}
-        onClick={() => { location.hash = "tasks"; }}>任务</button>
-      <div className="list-title"><h2>我的 Bot</h2><span>{bots?.length ?? "…"}</span></div>
-      <button className="add" onClick={() => open(null)} disabled={busy || !bots}>＋ 创建 Bot</button>
-      <nav aria-label="Bot 列表">{bots?.map(item => <button key={item.id} disabled={busy}
-        aria-current={!tasksOpen && selected === item.id ? "page" : undefined} onClick={() => open(item.id)}>
-        <Avatar bot={item} /><span className="nav-copy"><strong>{item.name}</strong><small>{item.role}</small></span>
-      </button>)}</nav>
-    </aside>
-    <main>{!bots ? <div className="profile">{error
-      ? <p className="error" role="alert">{error} <button onClick={load}>重试</button></p>
-      : <p>正在读取 Bot…</p>}</div>
-      : tasksOpen ? <Tasks bots={bots} />
-      : bot && !editing ? <Chat key={bot.id} bot={bot} busy={busy} setBusy={setBusy} onEdit={() => setEditing(true)} />
-      : <Profile key={selected ?? "new"} bot={bot} busy={busy} setBusy={setBusy} onSave={saved}
-          onCancel={bots.length ? () => open(bot?.id ?? bots[0].id) : null} />}</main>
+  const speaker = state?.active.match(/^(.+) · [^·]+$/u)?.[1].trim();
+  const activity = speaker ? speaker + " 思考中" : state?.active || "空闲";
+  const panelLabel = open ? "收起工作区" : "展开工作区";
+  return <div className="app">{syncError && <div className="sync-error" role="alert">同步中断 · {syncError}</div>}
+    {!state ? <main className="loading" role="status">正在连接 OpenBot...</main>
+      : !state.people.length ? <GroupSetup onCreated={snapshot => { pending.current?.abort(); setState(snapshot); setSyncError(""); }} />
+      : <><header className="topbar"><div className="wordmark"><Logo />OpenBot</div>
+        <nav className="members" aria-label="提及群成员">{state.people.map(p =>
+          <button key={p.name} title={"点击插入 @" + p.name} onClick={() => mention(p.name)}>@{p.name}</button>)}</nav>
+        <div className="activity" role="status" title={activity}><i className={"dot " + (state.active ? "RUNNING" : "PENDING")} />
+          <span>{activity}</span></div><ThemeToggle />
+        <button className="icon-btn toggle" aria-label={panelLabel} title={panelLabel} aria-expanded={open} aria-controls="inspector"
+          onClick={() => setOpen(!open)}><Icon name="panel" /></button></header>
+      <div className="workspace"><main className="conversation"><ChatStream people={state.people} messages={state.messages}
+        active={state.active} speaker={speaker} tasks={state.tasks} />
+        <Composer {...{ input, draft, setDraft, send }} thinking={Boolean(state.active)} sending={sending} error={sendError} /></main>
+        <RightPanel open={open} tasks={state.tasks} files={state.workspace_files} /></div></>}
   </div>;
 }
 

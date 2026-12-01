@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from room import run_turn
+from room import TaskTimeout, run_turn
 
 
 class RunTurnDiagnostics(unittest.TestCase):
@@ -47,6 +47,7 @@ class RunTurnDiagnostics(unittest.TestCase):
         self.proc.wait.return_value = 1
         with self.assertRaises(RuntimeError) as caught:
             run_turn(self.folder, "build", "test", lambda _: None)
+        self.assertIs(type(caught.exception), RuntimeError)
         self.assertEqual(str(caught.exception).splitlines(), [
             "OpenCode stopped before it finished (exit 1, reason tool-calls).",
             "Last tool: read (running) · Open file", "Last raw events:",
@@ -58,7 +59,7 @@ class RunTurnDiagnostics(unittest.TestCase):
                             '{"type":"step_finish","part":{"reason":"stop"}}\n']
         self.proc.stdin.write.side_effect = BrokenPipeError()
         self.timer.return_value.start.side_effect = lambda: self.timer.call_args.args[1]()
-        with patch("room.subprocess.run") as taskkill, self.assertRaises(RuntimeError) as caught:
+        with patch("room.subprocess.run") as taskkill, self.assertRaises(TaskTimeout) as caught:
             run_turn(self.folder, "build", "test", self.fail)
         self.assertEqual(self.timer.call_args.args[0], 600)
         if os.name == "nt":
