@@ -130,6 +130,11 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .project { margin-bottom: 8px; } .project summary { padding: 7px 0; overflow-wrap: anywhere; font: 13px var(--mono); }
 .project a { display: flex; align-items: center; gap: 7px; padding: 7px 6px 7px 12px; margin-left: 8px; border-left: 1px solid var(--border-hairline); color: var(--text-secondary); text-decoration: none; font: 12px var(--mono); }
 .project a small { margin-left: auto; white-space: nowrap; font-size: 10px; } .project a .icon { width: 13px; }
+.file-toolbar { padding: 8px 16px 0; text-align: right; }
+.file-action { padding: 3px 7px; border: 1px solid var(--border-hairline); border-radius: 6px; font-size: 12px; white-space: nowrap; }
+.file-action:hover:not(:disabled) { background: var(--bg-hover); }
+.file-row { display: flex; align-items: center; gap: 3px; }
+.file-row a { flex: 1; min-width: 0; }
 @media (max-width: 799px) {
   .topbar { padding: 0 10px; gap: 7px; } .members { padding-left: 7px; } .wordmark { font-size: 18px; }
   .wordmark .logo { width: 22px; } .activity { padding: 3px 7px; }

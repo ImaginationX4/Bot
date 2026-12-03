@@ -1,5 +1,6 @@
 async function request(path, { signal, body } = {}) {
-  const options = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const options = body instanceof FormData ? { method: "POST", body }
+    : body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
   let response;
   try { response = await fetch("/api/" + path, { ...options, signal, cache: "no-store" }); }
   catch (err) {
@@ -17,3 +18,9 @@ export const listRooms = signal => request("rooms", { signal });
 export const createRoom = (title, people) => request("rooms", { body: { title, people } });
 export const getRoomState = (roomId, signal) => request("rooms/" + encodeURIComponent(roomId) + "/state", { signal });
 export const sendRoomChat = (roomId, text) => request("rooms/" + encodeURIComponent(roomId) + "/chat", { body: { text } });
+
+export function uploadRoomFiles(roomId, files) {
+  const body = new FormData();
+  for (const file of files) body.append("files", file);
+  return request("rooms/" + encodeURIComponent(roomId) + "/workspace/upload", { body });
+}

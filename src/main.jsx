@@ -85,7 +85,8 @@ function RoomView({ roomId }) {
       <div className="workspace"><main className="conversation"><ChatStream people={state.people} messages={state.messages}
         active={state.active} speaker={speaker} tasks={state.tasks} />
         <Composer {...{ input, draft, setDraft, send }} thinking={Boolean(state.active)} sending={sending} error={sendError} /></main>
-        <RightPanel open={open} roomId={roomId} tasks={state.tasks} files={state.workspace_files} /></div></>}
+        <RightPanel open={open} roomId={roomId} tasks={state.tasks} files={state.workspace_files}
+          onUpload={() => refresh(true)} /></div></>}
   </>;
 }
 

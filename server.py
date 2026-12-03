@@ -10,10 +10,11 @@ from contextlib import closing
 from heapq import nsmallest
 from operator import itemgetter
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import RLock
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -153,6 +154,26 @@ def private(name):
     return name.startswith(".") or name.casefold() == "opencode.jsonl"
 
 
+def upload_name(filename):
+    parts = (filename or "").replace("\\", "/").split("/")
+    name = parts[-1]
+    if (not name or private(name) or ".." in name or ".." in parts
+            or name.endswith((" ", ".")) or re.search(r'[:*?"<>|\x00-\x1f]', name)
+            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0].rstrip(), re.I)):
+        raise HTTPException(400, "文件名不合法。")
+    return name
+
+
+def checked_upload_path(root, path):
+    try:
+        resolved = path.resolve()
+        if resolved.is_relative_to(root):
+            return resolved
+    except (OSError, RuntimeError):
+        pass
+    raise HTTPException(403, "上传路径超出当前群聊的工作区。")
+
+
 def inventory(root):
     projects = []
 
@@ -230,6 +251,41 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
+
+    @api.post("/api/rooms/{room_id}/workspace/upload", status_code=201)
+    def upload(room_id: str, files: list[UploadFile] = File()):
+        room = get_room(room_id)
+        names = [upload_name(file.filename) for file in files]
+        root = room.work.resolve()
+        folder = root / "uploads"
+        if checked_upload_path(root, folder) != folder:
+            raise HTTPException(403, "上传目录不能是链接。")
+        folder.mkdir(exist_ok=True)
+        saved = []
+        for file, name in zip(files, names):
+            base = folder / name
+            checked_upload_path(root, base)
+            temp = None
+            try:
+                with NamedTemporaryFile(dir=folder, prefix=".upload_", suffix=".tmp", delete=False) as stream:
+                    temp = Path(stream.name)
+                    shutil.copyfileobj(file.file, stream)
+                    size = stream.tell()
+                with room.lock:
+                    target = base
+                    suffix = 0
+                    while True:
+                        checked_upload_path(root, target)
+                        if not os.path.lexists(target):
+                            break
+                        suffix += 1
+                        target = base.with_name(f"{base.stem}_{suffix}{base.suffix}")
+                    os.replace(temp, target)
+                saved.append({"path": target.relative_to(root).as_posix(), "size": size})
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        return {"ok": True, "files": saved}
 
     @api.get("/workspace/{room_id}/{file_path:path}", response_class=FileResponse)
     def preview(room_id: str, file_path: str):
