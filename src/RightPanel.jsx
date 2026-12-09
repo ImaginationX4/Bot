@@ -80,7 +80,7 @@ function FileTree({ roomId, files }) {
   </details>);
 }
 
-export default function RightPanel({ open, roomId, tasks, files, onUpload }) {
+export default function RightPanel({ open, roomId, tasks, files, workspaceDir, isCustomWorkspace, workspaceAvailable = true, onUpload }) {
   const [tab, setTab] = useState("任务");
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
@@ -105,14 +105,18 @@ export default function RightPanel({ open, roomId, tasks, files, onUpload }) {
     <nav className="tabs" aria-label="工作区视图">{[["任务", tasks.length], ["文件", files.length]].map(([name, count]) =>
       <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>{name} <span>({count})</span></button>)}</nav>
     {!isTasks && <div className="file-toolbar">
+      <div className="workspace-source"><span>{isCustomWorkspace ? "本地项目" : "隔离工作区"}</span>
+        {isCustomWorkspace && <code title={workspaceDir}>{workspaceDir}</code>}
+      </div>
+      {isCustomWorkspace && !workspaceAvailable && <p className="workspace-missing error" role="status">绑定目录不存在或已移动</p>}
       <input type="file" ref={picker} multiple hidden onChange={upload} />
-      <button className="file-action" type="button" disabled={uploading} onClick={() => picker.current.click()}>
+      <button className="file-action" type="button" disabled={uploading || !workspaceAvailable} onClick={() => picker.current.click()}>
         {uploading ? "上传中..." : "上传文件"}
       </button>
       {uploadError && <p className="error" role="alert">{uploadError}</p>}
     </div>}
-    <div className="panel-body" key={tab}>{(isTasks ? tasks : files).length === 0
+    {(isTasks || workspaceAvailable) && <div className="panel-body" key={tab}>{(isTasks ? tasks : files).length === 0
       ? <div className="empty-panel"><Icon name={isTasks ? "tasks" : "folder"} /><p>{isTasks ? "暂无任务" : "工作区暂无文件"}</p></div>
-      : isTasks ? tasks.map(task => <TaskCard key={task.id} task={task} />) : <FileTree roomId={roomId} files={files} />}</div>
+      : isTasks ? tasks.map(task => <TaskCard key={task.id} task={task} />) : <FileTree roomId={roomId} files={files} />}</div>}
   </aside>;
 }

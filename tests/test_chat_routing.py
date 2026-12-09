@@ -29,7 +29,8 @@ class ChatRouting(unittest.TestCase):
         speakers = []
         answers = iter(replies)
 
-        def reply(folder, agent, prompt, show_tool):
+        def reply(folder, agent, prompt, show_tool, *, log_dir):
+            self.assertEqual(log_dir, self.room.folder)
             speakers.append(self.room.active)
             return next(answers)
 

@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import time
 import unittest
@@ -33,8 +34,8 @@ class ServerAPI(unittest.TestCase):
         self.addCleanup(close_rooms)
         return client, app
 
-    def create(self, people=PEOPLE, title=""):
-        response = self.client.post("/api/rooms", json={"people": people, "title": title})
+    def create(self, people=PEOPLE, title="", **options):
+        response = self.client.post("/api/rooms", json={"people": people, "title": title, **options})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
@@ -69,7 +70,8 @@ class ServerAPI(unittest.TestCase):
         self.assertEqual([r["id"] for r in rooms], ids)
         self.assertGreaterEqual(rooms[0]["created_at"], rooms[1]["created_at"])
         self.assertEqual(rooms[0]["people"], PEOPLE)
-        self.assertEqual(set(rooms[0]), {"id", "title", "people", "created_at", "active", "running_tasks"})
+        self.assertEqual(set(rooms[0]), {"id", "title", "people", "created_at", "active", "running_tasks",
+                                         "workspace_dir", "is_custom_workspace", "workspace_available"})
         self.assertTrue(all(r["active"] == "" and r["running_tasks"] == 0 for r in rooms))
         self.assertEqual(app.state.manager._rooms, {})
 
@@ -90,7 +92,7 @@ class ServerAPI(unittest.TestCase):
         self.assertEqual(self.client.post(chat, json={"text": " "}).status_code, 400)
         dispatch = '```task\n{"assignee":"Bo","goal":"Build site"}\n```'
         plan, build = Event(), Event()
-        def model(folder, agent, prompt, show_tool):
+        def model(folder, agent, prompt, show_tool, *, log_dir):
             if agent == "build":
                 self.assertTrue(build.wait(5))
                 return "Built"
@@ -164,10 +166,107 @@ class ServerAPI(unittest.TestCase):
 
     def test_workspace_limit_after_sorting(self):
         room_id = self.create()["room_id"]
+        work = self.folder / "rooms" / room_id / "work"
+        (work / "next-directory").mkdir()
         for i in reversed(range(502)):
-            (self.folder / "rooms" / room_id / "work" / f"{i:03}.txt").touch()
-        files = self.state(room_id)["workspace_files"]
+            (work / f"{i:03}.txt").touch()
+        visited = []
+        walk = os.walk
+
+        def counted_walk(root):
+            for row in walk(root):
+                visited.append(Path(row[0]))
+                yield row
+
+        with patch("room.os.walk", counted_walk):
+            files = self.state(room_id)["workspace_files"]
+        self.assertEqual(visited, [work.resolve()])
         self.assertEqual([f["path"] for f in files], [f"{i:03}.txt" for i in range(500)])
+
+    def test_invalid_binding_leaves_no_room_and_blank_uses_isolated_workspace(self):
+        before = set(self.folder.iterdir())
+        for raw in ("relative", str(self.folder / "missing"), str(self.folder), str(self.folder.parent)):
+            with self.subTest(raw=raw):
+                response = self.client.post("/api/rooms", json={"people": PEOPLE, "work_dir": raw})
+                self.assertEqual(response.status_code, 400)
+                self.assertRegex(response.json()["detail"], r"[\u4e00-\u9fff]")
+                self.assertEqual(set(self.folder.iterdir()), before)
+        state = self.create(work_dir="  ")
+        self.assertFalse(state["is_custom_workspace"])
+        self.assertTrue(state["workspace_available"])
+        self.assertEqual(Path(state["workspace_dir"]), self.folder.resolve() / "rooms" / state["room_id"] / "work")
+
+    def test_bound_project_listing_preview_upload_and_cold_restart(self):
+        project = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (project / "index.html").write_bytes(b"<p>local</p>")
+        for name in (".git/config", ".env", ".tmp/run", ".venv/bin/tool", "node_modules/a.js", "venv/bin/tool",
+                     "__pycache__/x.pyc", "dist/app.js", "build/out", "target/out", "opencode.jsonl"):
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        state = self.create(work_dir=f' "{project}" ')
+        room_id = state["room_id"]
+        expected = dict(workspace_dir=str(project), is_custom_workspace=True, workspace_available=True)
+        client, app = self.open_client()
+        summary, = client.get("/api/rooms").json()["rooms"]
+        self.assertEqual(app.state.manager._rooms, {})
+        route = f"/api/rooms/{room_id}"
+        cold = client.get(route + "/state").json()
+        for view in (state, summary, cold):
+            self.assertEqual({k: view[k] for k in expected}, expected)
+        self.assertEqual(cold["workspace_projects"], ["index.html"])
+        self.assertEqual(cold["workspace_files"], [dict(path="index.html", project="index.html", size=12)])
+        preview = f"/workspace/{room_id}/"
+        response = client.get(preview + "index.html")
+        self.assertEqual((response.status_code, response.content), (200, b"<p>local</p>"))
+        for path in (".git/config", ".env", "opencode.jsonl", "%2e%2e/group.db", "%2e%2e%5cgroup.db"):
+            with self.subTest(path=path):
+                self.assertEqual(client.get(preview + path).status_code, 403)
+        uploaded = client.post(route + "/workspace/upload", files={"files": ("hello.md", b"hello")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        self.assertEqual((project / "uploads/hello.md").read_bytes(), b"hello")
+
+    def test_rooms_bound_to_one_project_keep_both_uploads(self):
+        project = Path(self.enterContext(TemporaryDirectory())).resolve()
+        rooms = [self.create(work_dir=str(project))["room_id"] for _ in range(2)]
+
+        def upload(room_id):
+            response = self.client.post(f"/api/rooms/{room_id}/workspace/upload",
+                                        files={"files": ("report.md", room_id.encode())})
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()["files"][0]["path"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            paths = list(pool.map(upload, rooms))
+        self.assertCountEqual(paths, ["uploads/report.md", "uploads/report_1.md"])
+        self.assertEqual([(project / path).read_bytes() for path in paths], [r.encode() for r in rooms])
+
+    def test_missing_project_does_not_block_other_rooms_or_recreate_directory(self):
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        project = parent / "project"
+        project.mkdir()
+        bound = self.create(work_dir=str(project))["room_id"]
+        other = self.create()["room_id"]
+        project.rmdir()
+        client, app = self.open_client()
+        rooms = {r["id"]: r for r in client.get("/api/rooms").json()["rooms"]}
+        self.assertEqual(app.state.manager._rooms, {})
+        self.assertFalse(rooms[bound]["workspace_available"])
+        self.assertTrue(rooms[other]["workspace_available"])
+        route = f"/api/rooms/{bound}"
+        state = client.get(route + "/state").json()
+        self.assertTrue(state["is_custom_workspace"])
+        self.assertFalse(state["workspace_available"])
+        self.assertEqual((state["workspace_files"], state["workspace_projects"]), ([], []))
+        for response, status in ((client.get(f"/workspace/{bound}/index.html"), 404),
+                                 (client.post(route + "/workspace/upload", files={"files": ("a.md", b"a")}), 404),
+                                 (client.post(route + "/chat", json={"text": "Hello"}), 400)):
+            self.assertEqual(response.status_code, status)
+            self.assertIn("绑定目录不存在或已移动", response.json()["detail"])
+        self.assertFalse(project.exists())
+        self.assertEqual(client.get(f"/api/rooms/{other}/state").status_code, 200)
+        project.mkdir()
+        self.assertTrue(client.get(route + "/state").json()["workspace_available"])
 
     def test_import_legacy_in_place(self):
         with closing(sqlite3.connect(self.folder / "group.db")) as db, db:

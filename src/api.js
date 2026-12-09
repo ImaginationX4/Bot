@@ -15,7 +15,8 @@ async function request(path, { signal, body } = {}) {
 }
 
 export const listRooms = signal => request("rooms", { signal });
-export const createRoom = (title, people) => request("rooms", { body: { title, people } });
+export const createRoom = (title, people, workDir) =>
+  request("rooms", { body: { title, people, work_dir: workDir?.trim() || null } });
 export const getRoomState = (roomId, signal) => request("rooms/" + encodeURIComponent(roomId) + "/state", { signal });
 export const sendRoomChat = (roomId, text) => request("rooms/" + encodeURIComponent(roomId) + "/chat", { body: { text } });
 

@@ -86,6 +86,7 @@ function RoomView({ roomId }) {
         active={state.active} speaker={speaker} tasks={state.tasks} />
         <Composer {...{ input, draft, setDraft, send }} thinking={Boolean(state.active)} sending={sending} error={sendError} /></main>
         <RightPanel open={open} roomId={roomId} tasks={state.tasks} files={state.workspace_files}
+          workspaceDir={state.workspace_dir} isCustomWorkspace={state.is_custom_workspace} workspaceAvailable={state.workspace_available}
           onUpload={() => refresh(true)} /></div></>}
   </>;
 }

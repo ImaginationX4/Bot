@@ -131,6 +131,10 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .project a { display: flex; align-items: center; gap: 7px; padding: 7px 6px 7px 12px; margin-left: 8px; border-left: 1px solid var(--border-hairline); color: var(--text-secondary); text-decoration: none; font: 12px var(--mono); }
 .project a small { margin-left: auto; white-space: nowrap; font-size: 10px; } .project a .icon { width: 13px; }
 .file-toolbar { padding: 8px 16px 0; text-align: right; }
+.workspace-source { display: flex; gap: 8px; align-items: baseline; padding: 3px 0 8px; text-align: left; font-size: 12px; }
+.workspace-source span { flex: none; }
+.workspace-source code { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-secondary); }
+.workspace-missing { text-align: left; margin-bottom: 6px; }
 .file-action { padding: 3px 7px; border: 1px solid var(--border-hairline); border-radius: 6px; font-size: 12px; white-space: nowrap; }
 .file-action:hover:not(:disabled) { background: var(--bg-hover); }
 .file-row { display: flex; align-items: center; gap: 3px; }
@@ -162,6 +166,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .sidebar-closed .topbar { padding-left: 50px; }
 .setup-card { position: relative; }
 .group-title { display: grid; gap: 6px; margin-bottom: 20px; }
+.group-title small { color: var(--text-secondary); font-size: 12px; }
 .cancel-room, .reuse-members { color: var(--text-secondary); font-size: 12px; }
 .cancel-room { position: absolute; right: 14px; top: 12px; }
 .reuse-members { display: block; margin-bottom: 12px; padding: 4px 8px; border: 1px solid var(--border-hairline); border-radius: 6px; }

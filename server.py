@@ -7,7 +7,6 @@ import stat
 import time
 from concurrent.futures import Future
 from contextlib import closing
-from heapq import nsmallest
 from operator import itemgetter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -20,7 +19,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from room import Room
+from room import (WORKSPACE_FILE_LIMIT, Room, private, saved_work_dir, validate_workspace_path,
+                  walk_workspace, workspace_available)
 
 ROOT = Path(__file__).resolve().parent
 TASK_FIELDS = ("id", "assignee", "assigner", "goal", "status", "result", "depth", "parent_id", "failure_kind")
@@ -34,6 +34,7 @@ class Person(BaseModel):
 class Group(BaseModel):
     title: str = ""
     people: list[Person]
+    work_dir: str | None = None
 
 
 class Chat(BaseModel):
@@ -42,9 +43,9 @@ class Chat(BaseModel):
 
 class _NewRoom(Room):
     """Only start consuming tasks after the new room is registered on disk."""
-    def __init__(self, folder):
+    def __init__(self, folder, work_dir=None):
         self.registered = Future()
-        super().__init__(folder)
+        super().__init__(folder, work_dir)
 
     def _task_worker(self):
         if self.registered.result():
@@ -67,12 +68,16 @@ class RoomManager:
                 if not {"name", "role"} <= {row[1] for row in db.execute("PRAGMA table_info(people)")}:
                     return
                 people = db.execute("SELECT name, role FROM people ORDER BY rowid").fetchall()
+                work_dir = saved_work_dir(db)
             if len(people) >= 2:
-                self._register("default", "默认群聊", ".", people)
+                self._register("default", "默认群聊", ".", people, work_dir)
 
-    def _register(self, room_id, title, rel_dir, people):
+    def _register(self, room_id, title, rel_dir, people, work_dir=None):
         entry = dict(id=room_id, title=title, rel_dir=rel_dir, created_at=time.time(),
                      people=[dict(name=n, role=r) for n, r in people])
+        if work_dir is not None:
+            # The immutable binding also belongs in the index for cold room listings.
+            entry["work_dir"] = str(work_dir)
         tmp = self.index.with_suffix(".json.tmp")
         try:
             tmp.write_text(json.dumps([*self._entries.values(), entry], ensure_ascii=False, indent=2), encoding="utf-8")
@@ -92,7 +97,12 @@ class RoomManager:
                     with room.lock:
                         active = room.active
                         running = room.db.execute("SELECT count(*) FROM tasks WHERE status='RUNNING'").fetchone()[0]
-                result.append(dict(item, active=active, running_tasks=running))
+                    info = workspace_info(room.work, room.custom_work_dir)
+                else:
+                    saved = entry.get("work_dir")
+                    work = Path(saved) if saved else self.root / entry["rel_dir"] / "work"
+                    info = workspace_info(work, bool(saved))
+                result.append(dict(item, active=active, running_tasks=running, **info))
             return result
 
     def get_room(self, room_id):
@@ -116,7 +126,8 @@ class RoomManager:
         with self.lock:
             return self._entries[room_id]["title"]
 
-    def create_room(self, people, title=""):
+    def create_room(self, people, title="", work_dir: str | None = None):
+        workspace = validate_workspace_path(work_dir, [self.root]) if work_dir and work_dir.strip() else None
         with self.lock:
             parent = self.root / "rooms"
             if parent.resolve() != parent:
@@ -134,10 +145,13 @@ class RoomManager:
                     continue
             room = None
             try:
-                room = _NewRoom(folder)
+                room = _NewRoom(folder, workspace)
+                if room.custom_work_dir and room.work != workspace:
+                    raise ValueError("项目目录在建群期间已移动，请重新选择。")
                 room.create(people)
                 members = room.snapshot()[0]
-                self._register(room_id, title.strip() or " · ".join(n for n, _ in members), "rooms/" + room_id, members)
+                self._register(room_id, title.strip() or " · ".join(n for n, _ in members),
+                               "rooms/" + room_id, members, room.work if room.custom_work_dir else None)
             except Exception:
                 if room is not None:
                     room.registered.set_result(False)
@@ -150,8 +164,8 @@ class RoomManager:
             return room_id
 
 
-def private(name):
-    return name.startswith(".") or name.casefold() == "opencode.jsonl"
+def workspace_info(work, custom):
+    return dict(workspace_dir=str(work), is_custom_workspace=custom, workspace_available=workspace_available(work))
 
 
 def upload_name(filename):
@@ -176,34 +190,33 @@ def checked_upload_path(root, path):
 
 def inventory(root):
     projects = []
-
-    def files():
-        for folder, dirs, names in root.walk():
-            def listed(name):
-                return not private(name) and name.casefold() not in {"__pycache__", "node_modules"}
-
-            dirs[:] = [d for d in dirs if listed(d) and not (folder / d).is_junction()]
+    files = []
+    for folder, dirs, names in walk_workspace(root):
+        if folder == root:
+            projects.extend(d + "/" for d in dirs)
+        for name in names:
+            path = folder / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue  # Files can move or become inaccessible between polls.
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            rel = path.relative_to(root)
             if folder == root:
-                projects.extend(d + "/" for d in dirs)
-            for name in filter(listed, names):
-                path = folder / name
-                try:
-                    info = path.lstat()
-                except FileNotFoundError:
-                    continue  # A build can move its outputs during a poll.
-                if stat.S_ISREG(info.st_mode):
-                    rel = path.relative_to(root)
-                    if folder == root:
-                        projects.append(name)
-                    yield {"path": rel.as_posix(), "project": rel.parts[0], "size": info.st_size}
-
-    first = nsmallest(500, files(), key=itemgetter("path"))
-    return sorted(projects), first
+                projects.append(name)
+            files.append(dict(path=rel.as_posix(), project=rel.parts[0], size=info.st_size))
+            if len(files) == WORKSPACE_FILE_LIMIT:
+                break
+        if len(files) == WORKSPACE_FILE_LIMIT:
+            break
+    return sorted(projects), sorted(files, key=itemgetter("path"))
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
     api = FastAPI(title="OpenBot")
     init_lock = RLock()
+    upload_lock = RLock()  # Two rooms can now upload to the same project directory.
 
     def manager():
         with init_lock:
@@ -217,6 +230,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except KeyError:
             raise HTTPException(404, "找不到这个群聊。") from None
 
+    def require_workspace(room):
+        try:
+            return room.require_workspace()
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     @api.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         return JSONResponse({"detail": "请求参数无效。"}, status_code=400)
@@ -229,17 +248,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def state(room_id: str):
         room = get_room(room_id)
         people, messages, active, tasks = room.snapshot()
-        projects, files = inventory(room.work)
+        info = workspace_info(room.work, room.custom_work_dir)
+        projects, files = inventory(room.work) if info["workspace_available"] else ([], [])
         return {"brand": api.title, "room_id": room_id, "title": manager().title(room_id), "active": active,
                 "people": [dict(name=n, role=r, is_leader=i == 0) for i, (n, r) in enumerate(people)],
                 "messages": [dict(id=i, name=n, kind=k, body=b) for i, (n, k, b) in enumerate(messages, 1)],
                 "tasks": [{key: row[key] for key in TASK_FIELDS} for row in tasks],
-                "workspace_projects": projects, "workspace_files": files}
+                "workspace_projects": projects, "workspace_files": files, **info}
 
     @api.post("/api/rooms", status_code=201)
     def group(body: Group):
         try:
-            room_id = manager().create_room([(p.name, p.role) for p in body.people], body.title)
+            room_id = manager().create_room([(p.name, p.role) for p in body.people], body.title, body.work_dir)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return state(room_id)
@@ -256,7 +276,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def upload(room_id: str, files: list[UploadFile] = File()):
         room = get_room(room_id)
         names = [upload_name(file.filename) for file in files]
-        root = room.work.resolve()
+        root = require_workspace(room)
         folder = root / "uploads"
         if checked_upload_path(root, folder) != folder:
             raise HTTPException(403, "上传目录不能是链接。")
@@ -271,7 +291,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     temp = Path(stream.name)
                     shutil.copyfileobj(file.file, stream)
                     size = stream.tell()
-                with room.lock:
+                with upload_lock:
                     target = base
                     suffix = 0
                     while True:
@@ -289,7 +309,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/workspace/{room_id}/{file_path:path}", response_class=FileResponse)
     def preview(room_id: str, file_path: str):
-        root = get_room(room_id).work.resolve()
+        root = require_workspace(get_room(room_id))
         parts = file_path.replace("\\", "/").split("/")
         if (Path(file_path).anchor or any(private(p) for p in parts)
                 or (os.name == "nt" and any(":" in p or p.endswith((" ", ".")) for p in parts))):

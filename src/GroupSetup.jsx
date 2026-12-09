@@ -18,7 +18,7 @@ export default function GroupSetup({ current, onCancel, onCreated }) {
     setBusy(true);
     setError("");
     try {
-      const room = await createRoom(data.get("title").trim(), people);
+      const room = await createRoom(data.get("title").trim(), people, data.get("work_dir"));
       if (mounted.current) onCreated(room);
     }
     catch (err) { setError(err.message); }
@@ -29,6 +29,12 @@ export default function GroupSetup({ current, onCancel, onCreated }) {
     <div className="setup-title"><Logo /><h1 id="brand">OpenBot</h1><p>多智能体协作工作台</p></div>
     <form noValidate onSubmit={submit}><fieldset disabled={busy}>
       <label className="group-title">群聊名称<input name="title" placeholder="留空自动生成" /></label>
+      <div className="group-title">
+        <label htmlFor="work-dir">项目目录（选填）</label>
+        <input id="work-dir" name="work_dir" aria-describedby="work-dir-help" spellCheck={false} autoComplete="off"
+          placeholder="留空使用默认隔离工作区，或粘贴本机项目绝对路径（如 D:\projects\my-app）" />
+        <small id="work-dir-help">绑定后 Agent 将直接在该目录内协作读写，建群后不可更改</small>
+      </div>
       <div className="roster-heading">群成员 <span className="count">{rows.length} / 5</span></div>
       {current && <button className="reuse-members" type="button" onClick={() =>
         setRows(current.people.map(p => ({ ...p, id: nextId.current++ })))}>复用当前群成员</button>}

@@ -54,7 +54,7 @@ class TaskDispatch(unittest.TestCase):
         goal = "Write a report for @Lead"
         plans, builds = [], []
 
-        def model(folder, agent, prompt, show_tool):
+        def model(folder, agent, prompt, show_tool, *, log_dir):
             if agent == "plan":
                 plans.append(prompt)
                 return block(json.dumps({"assignee": "Coder", "goal": goal})) if len(plans) == 1 else "Hello"
@@ -143,7 +143,7 @@ class TaskDispatch(unittest.TestCase):
             self.room.start("What is here?")
             self.assertIn("Workspace directories/files: (empty)", chat.call_args.args[2])
 
-        def build(folder, mode, prompt, show_tool):
+        def build(folder, mode, prompt, show_tool, *, log_dir):
             page = folder / "grokbot-site" / "index.html"
             goal = json.loads(prompt.splitlines()[0])["goal"]
             if goal == "Create grokbot-site/index.html":
@@ -175,7 +175,7 @@ class TaskDispatch(unittest.TestCase):
         active = 0
         started, release = Event(), Event()
 
-        def build(folder, agent, prompt, show_tool):
+        def build(folder, agent, prompt, show_tool, *, log_dir):
             nonlocal active
             task_id = {"First": 1, "Second": 2}[json.loads(prompt.splitlines()[0])["goal"]]
             with lock:

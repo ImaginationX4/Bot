@@ -45,7 +45,7 @@ class TaskWake(unittest.TestCase):
         prompts = []
         replies = iter(["@QA", assignment("prepare"), "@Lead please check", assignment("revise"), "All done."])
 
-        def model(folder, mode, prompt, show_tool):
+        def model(folder, mode, prompt, show_tool, *, log_dir):
             if mode == "build":
                 return "output for " + json.loads(prompt.splitlines()[0])["goal"]
             prompts.append(prompt)
@@ -81,7 +81,7 @@ class TaskWake(unittest.TestCase):
         cases = [("QA", 0, "error", user), ("QA", 3, "error", user), ("QA", 3, "timeout", limit),
                  (None, 0, "done", ""), (None, 0, "error", ""), (None, 3, "timeout", ""), ("Absent", 0, "done", "")]
 
-        def model(folder, mode, prompt, show_tool):
+        def model(folder, mode, prompt, show_tool, *, log_dir):
             goal = json.loads(prompt.split("\n", 1)[0])["goal"]
             if goal == "error":
                 raise RuntimeError("timed out")  # Wording alone must not trigger a timeout wake.
@@ -114,7 +114,7 @@ class TaskWake(unittest.TestCase):
                 self.assertTrue(release_launch.wait(5))
             start_thread(thread)
 
-        def model(folder, mode, prompt, show_tool):
+        def model(folder, mode, prompt, show_tool, *, log_dir):
             if mode == "plan":
                 plan_threads.append(current_thread())
                 if len(plan_threads) == 1:
@@ -151,7 +151,7 @@ class TaskWake(unittest.TestCase):
                           ("Group", "TaskWake"), ("Lead", "Chat reply")])
 
     def test_rework_chain_stops_at_depth_three(self):
-        def model(folder, mode, prompt, show_tool):
+        def model(folder, mode, prompt, show_tool, *, log_dir):
             if mode == "build":
                 return "done"
             return assignment("follow-up") if len(self.chats) < 6 else "test guard"
@@ -168,7 +168,7 @@ class TaskWake(unittest.TestCase):
 
     def test_directory_and_worker_guard_failures_need_user(self):
         (self.room.work / "site").touch()
-        with patch("room.run_turn", side_effect=lambda folder, *_: (folder / "site").mkdir()):
+        with patch("room.run_turn", side_effect=lambda folder, *_, log_dir: (folder / "site").mkdir()):
             self.room.dispatch_task("Coder", "Create the site folder", assigner="Lead")
             self.room.wait_for_tasks()
         with patch.object(self.room, "run_task", side_effect=RuntimeError("worker fault")) as run:
